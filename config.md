@@ -43,7 +43,7 @@
 위 표에 없어 구현에 필요했던 값이다. 근거가 없는 가정이며 `etc/logs/build_report_20261109.md`의 질의에 적었다. 이전 판은 `backup/config_20261109_before_coder_keys.md`.
 | 키 | 값 | 설명 |
 |---|---|---|
-| mobility.root | path/to/mobility |  이동성 원본(읽기 전용) |
+| mobility.root | D:/ReSwipe/mobility_v2/g9x500/krauss | 이동성 원본(읽기 전용) |
 | layer.jitter_frac | 0.1 | periodic_jitter의 ±비율(위 layer.publish 설명의 ±10%) |
 | layer.T2.publish | poisson | 위 layer.publish 설명의 "T2는 항상 poisson" |
 | layer.T4.publish | cam | LP1-07: 구간 차량의 CAM 생성 규칙(EN 302 637-2, 4 m, 0.5 m/s, 0.1~1 s)으로 발행. period_s 0.1은 최소 간격 |

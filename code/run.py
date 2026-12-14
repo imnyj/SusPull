@@ -33,15 +33,16 @@ from ldm.layers import layers_from  # noqa: E402
 from mobility.extract import extract_zone_events, is_current, load_zone_events  # noqa: E402
 from mobility.predictor import ArrivalPredictor, fit_topic_stats, load_topic_stats  # noqa: E402
 from policy.baselines import BASELINES, StatBound  # noqa: E402
-from policy.proposed import (LayeredProxySub, LayeredProxySubC, LayeredProxySubC2, LayeredProxySubD, LayeredProxySubDMean,  # noqa: E402
-                             LayeredProxySubH, LayeredProxySubHo,
-                             LayeredProxySubMean)
+from policy.proposed import (EarlySubQ, LayeredProxySub, LayeredProxySubC, LayeredProxySubC2,  # noqa: E402
+                             LayeredProxySubD, LayeredProxySubDK, LayeredProxySubDKHold, LayeredProxySubDKMean,
+                             LayeredProxySubDMean, LayeredProxySubH, LayeredProxySubHo, LayeredProxySubMean,
+                             PullKeepE, PullKeepEMean, PullKeepQ, PullQ)
 from scenario import DATA, Scenario, list_scenarios, parse_env  # noqa: E402
 
 
 def lower_priority():
     """현재 프로세스를 Idle(Windows) 또는 nice 17(그 밖)로 낮춘다. 작업 프로세스 시작 때도 부른다.
-    우선순위 정책(2026-11-12 사용자): p4 > P1 > light_paper1(이 실험)."""
+    Runs share the machine with other jobs, so they yield the CPU."""
     try:
         p = psutil.Process()
         if os.name == "nt":
@@ -57,12 +58,37 @@ def lower_priority():
         pass
 
 METHODS = ["Proposed", "PullOnly", "EarlySub", "RSUC", "ReA", "StatBound", "Oracle"]
-EXTRA_METHODS = ["ProposedMean", "ProposedC", "ProposedH", "ProposedHo", "ProposedC2", "ProposedD", "ProposedDMean"]   # G7 ablation, --methods로만 실행(기본 실행과 rng 첨자에 영향 없음)
-CALIB_KNOB = {"StatBound": "statbound_ca", "ReA": "rea_mult", "RSUC": "rsuc_mult"}
+EXTRA_METHODS = ["ProposedMean", "ProposedC", "ProposedH", "ProposedHo", "ProposedC2", "ProposedD", "ProposedDMean",
+                 "PullQ", "EarlySubQ",   # 아래 둘은 12-10 유지 pull 변형(끝에 더해 기존 방안의 rng 첨자를 지킨다)
+                 "ProposedDK", "PullKeepQ",   # G7 ablation, --methods로만 실행(기본 실행과 rng 첨자에 영향 없음)
+                 "ProposedDKMean", "ProposedDKHold", "PullKeepE",   # 12-11 DK 기준 ablation(역시 끝에 더한다)
+                 "PullKeepEMean"]   # 12-14 PullKeepE 기준 평균 시작 ablation(LP1-25 (나))
+EPS_FIXED = ("PullKeepE", "PullKeepEMean")   # 조절 파일 없이 eps를 그대로 수준으로 쓰는 방안(단위 키에 eps가 붙는다)
+CALIB_KNOB = {"StatBound": "statbound_ca", "ReA": "rea_mult", "RSUC": "rsuc_mult", "PullQ": "optuna", "EarlySubQ": "optuna",
+              "PullKeepQ": "optuna"}
+# 12-08 새 비교 방안의 조절 변수(분위수 수준)는 optuna로 찾는다: (탐색 하한, 상한, 미리 넣는 값의 eps 배율)
+OPTUNA_SPACE = {"PullQ": (0.0005, 0.9, 0.5), "EarlySubQ": (0.0005, 0.5, 1.0),
+                "PullKeepQ": (0.0005, 0.5, 1.0)}   # 유지 시작 수준 = LAPS의 구독 시작 수준과 같은 뜻(기한 = 1 - 수준)
+OPTUNA_TRIALS = int(os.environ.get("LAYEREDAOI_OPTUNA_TRIALS", "16"))
+OPTUNA_EPS = 0.01
+# 조절 기준: viol(이전: 위반 시간 비율과 총 백홀) | late32(12-08: 계층 3·2 늦은 첫 수신 최댓값과 계층 3·2 백홀)
+CALIB_METRIC = os.environ.get("LAYEREDAOI_CALIB_METRIC", "viol")
+CALIB_COLS = {"viol": ("viol_all", "bh_bytes"), "late32": ("late32_max", "bh32_bytes")}[CALIB_METRIC]
 RUNS = Path(os.environ.get("LAYEREDAOI_RUNS", DATA / "runs"))   # 시험에서만 바꾼다
 REBUILD_EVERY = 200
 CALIB = Path(os.environ.get("LAYEREDAOI_CALIB", DATA / "calib"))   # LP1-07 재실행은 calib_v2(이전 역산을 건너뛰지 않게)
 LOGS = ROOT / "etc" / "logs"
+# 12-11: 계층 2 PullReq/Notify 되풀이를 고치기 전의 결과 폴더. 고친 코드의 결과가 섞이지 않게 여기에 쓰는 실행을 거부한다.
+# 새 실행은 LAYEREDAOI_RUNS = data/runs_v5, LAYEREDAOI_CALIB = data/calib_v5로 한다(etc/scripts/chain_v5.ps1)
+FROZEN_DIRS = ("runs_v4", "calib_v4")
+SIM_REV = "20261211"      # row.csv의 sim_rev 열: 모의 실험 동작이 바뀐 날짜(되풀이 수정). 이전 결과에는 이 열이 없다
+
+
+def check_not_frozen():
+    bad = [str(p) for p in (RUNS, CALIB) if p.name in FROZEN_DIRS]
+    if bad:
+        raise SystemExit(f"동결된 폴더에는 쓰지 않는다(12-11 수정 전 결과): {bad}. "
+                         "LAYEREDAOI_RUNS, LAYEREDAOI_CALIB을 data/runs_v5, data/calib_v5로 지정한다")
 LOG = logging.getLogger("layeredaoi")
 
 
@@ -91,7 +117,10 @@ def make_policy(method, cfg, layers, eps, knob, predictor, seed):
     rng = np.random.default_rng([int(seed), (METHODS + EXTRA_METHODS).index(method), 99])
     cls = {"Proposed": LayeredProxySub, "ProposedMean": LayeredProxySubMean, "ProposedC": LayeredProxySubC,
            "ProposedH": LayeredProxySubH, "ProposedHo": LayeredProxySubHo, "ProposedC2": LayeredProxySubC2,
-           "ProposedD": LayeredProxySubD, "ProposedDMean": LayeredProxySubDMean}.get(method) or BASELINES[method]
+           "ProposedD": LayeredProxySubD, "ProposedDMean": LayeredProxySubDMean,
+           "PullQ": PullQ, "EarlySubQ": EarlySubQ, "ProposedDK": LayeredProxySubDK, "PullKeepQ": PullKeepQ,
+           "ProposedDKMean": LayeredProxySubDKMean, "ProposedDKHold": LayeredProxySubDKHold,
+           "PullKeepE": PullKeepE, "PullKeepEMean": PullKeepEMean}.get(method) or BASELINES[method]
     return cls(cfg, layers, eps=eps, knob=knob, predictor=predictor, rng=rng)
 
 
@@ -99,9 +128,39 @@ def predictor_file(env):
     return DATA / "predictor" / f"{env}.npz"
 
 
-def stats_file(env):
-    """stats.from_fit: 토픽별 평균 체류, eps별 평균 앞당김(fit seed)."""
-    return DATA / "stats" / f"{env}.npz"
+def stats_file(env, cfg=None):
+    """stats.from_fit: 토픽별 평균 체류, eps별 평균 앞당김(fit seed). 가정 백홀 지연이 기본과 다르면 따로 둔다."""
+    db = None if cfg is None else cfg.db_assumed
+    sub_dir = "stats" if db is None or abs(db - 0.010) < 1e-12 else f"stats_db{db:g}"
+    return DATA / sub_dir / f"{env}.npz"
+
+
+def fit_env(cfg, env):
+    """학습 환경 어긋남 민감도: 밀도 순서로 fit_shift만큼 옆 환경(같은 제한속도). 끝이면 반대쪽으로 간다."""
+    k = int(getattr(cfg, "fit_shift", 0))
+    if not k:
+        return env
+    d, v = parse_env(env)
+    ds = sorted({parse_env(p.stem)[0] for p in (DATA / "predictor").glob("d*_v*.npz") if parse_env(p.stem)[1] == v})
+    i = ds.index(d)
+    j = i + k if 0 <= i + k < len(ds) else i - k
+    return f"d{ds[j]:g}_v{v}"
+
+
+def var_tag(cfg):
+    """실행 변형 꼬리표(단위 키, 조절 파일 이름). 기본값이면 빈 문자열."""
+    t = ""
+    if cfg.report_rate < 1.0:
+        t += f"__rr{cfg.report_rate:g}"
+    if abs(cfg.backhaul["delay_s"] - 0.010) > 1e-12:
+        t += f"__db{cfg.backhaul['delay_s']:g}"
+    if "assumed_s" in cfg.backhaul:
+        t += f"__dba{cfg.backhaul['assumed_s']:g}"
+    if abs(cfg.radio["rate_bps"] - 50e6) > 1:
+        t += f"__rate{cfg.radio['rate_bps'] / 1e6:g}M"
+    if cfg.fit_shift:
+        t += f"__fs{cfg.fit_shift}"
+    return t
 
 
 def cfg_for(cfg, ratio):
@@ -125,9 +184,10 @@ def simulate(cfg, env, seed, method, eps=None, knob=None):
     """한 시나리오, 한 방안 실행. 요약 지표 dict."""
     layers = layers_from(cfg)
     ze = load_zone_events(Scenario(cfg.mobility_root, env, seed).zone_file)
-    pred = ArrivalPredictor.load(predictor_file(env))
+    fe = fit_env(cfg, env)
+    pred = ArrivalPredictor.load(predictor_file(fe))
     pol = make_policy(method, cfg, layers, eps, knob, pred, seed)
-    stats = load_topic_stats(stats_file(env))
+    stats = load_topic_stats(stats_file(fe, cfg))
     t = time.time()
     cam = load_rates(env, seed) if any(L.publish == "cam" for L in layers) else None
     out = Engine(cfg, layers, ze, pol, pred, seed, stats=stats, cam=cam).run()
@@ -150,7 +210,7 @@ def task_extract(args):
 
 def task_predictor(args):
     cfg, env = args
-    f, fs = predictor_file(env), stats_file(env)
+    f, fs = predictor_file(env), stats_file(env, cfg)
     if f.exists() and fs.exists():
         return env, "skip"
     zes = [load_zone_events(Scenario(cfg.mobility_root, env, s).zone_file) for s in cfg.seeds_fit]
@@ -160,7 +220,8 @@ def task_predictor(args):
     else:
         pred = ArrivalPredictor.fit_error(zes, cfg.predictor["v_floor_mps"], cfg.predictor["hop_buckets"],
                                           cfg.warmup_s, t_end, out_path=f)
-    fit_topic_stats(zes, pred, cfg.eps, cfg.backhaul["delay_s"], cfg.warmup_s, t_end, out_path=fs,
+    fs.parent.mkdir(parents=True, exist_ok=True)
+    fit_topic_stats(zes, pred, cfg.eps, cfg.db_assumed, cfg.warmup_s, t_end, out_path=fs,
                     until_edge=cfg.demand_until == "edge_exit")
     return env, "ok"
 
@@ -170,6 +231,35 @@ def calib_file(env, method, ratio=0.0, layers=DEFAULT_AMAX_LAYERS):
     return CALIB / f"{env}__{method}{ratio_tag(ratio, layers)}_grid.csv"
 
 
+def _calib_eval(cfg, env, method, knob, eps=None):
+    rs = [simulate(cfg, env, s, method, eps=eps, knob=knob) for s in cfg.calib["seeds"]]
+    return {k: float(np.mean([r[k] for r in rs])) for k in ("viol_all", "bh_bytes", "late32_max", "bh32_bytes")}
+
+
+def calib_optuna(cfg, env, method, ratio):
+    """PullQ, EarlySubQ의 분위수 수준을 fit seed에서 optuna(TPE)로 찾는다. eps_sweep 값에 해당하는 수준을 먼저
+    넣고(LAPS와 같은 수준), 나머지 시도는 eps = OPTUNA_EPS에서 '늦음 <= eps 중 백홀 최소'를 향한다.
+    모든 시도를 격자 파일에 남기므로 eps마다 choose_knob이 그 가운데서 고른다."""
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    lo, hi, mult = OPTUNA_SPACE[method]
+    c_con, c_cost = CALIB_COLS
+    rows = []
+
+    def objective(trial):
+        q = trial.suggest_float("q", lo, hi, log=True)
+        res = _calib_eval(cfg, env, method, q, eps=OPTUNA_EPS)
+        rows.append({"env": env, "method": method, "amax_ratio": ratio, "knob": q, "signature": "", **res})
+        over = max(0.0, res[c_con] / OPTUNA_EPS - 1.0)
+        return res[c_cost] * (1.0 + 10.0 * over)
+
+    study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=20261208))
+    for e in cfg.eps:
+        study.enqueue_trial({"q": min(max(e * mult, lo), hi)})
+    study.optimize(objective, n_trials=max(OPTUNA_TRIALS, len(cfg.eps)))
+    return rows
+
+
 def task_calib(args):
     """fit seed(calib.seeds)에서 격자 값마다 실행해 (조절 변수, 위반율, 백홀)을 저장한다."""
     cfg, env, method, ratio = args
@@ -177,6 +267,9 @@ def task_calib(args):
     f = calib_file(env, method, ratio, cfg.amax_layers)
     if f.exists():
         return env, method, "skip"
+    if CALIB_KNOB[method] == "optuna":
+        _write_csv_atomic(f, calib_optuna(cfg, env, method, ratio))
+        return env, method, "ok"
     grid = cfg.calib[CALIB_KNOB[method]]
     rows, cache = [], {}
     pred = ArrivalPredictor.load(predictor_file(env))
@@ -193,9 +286,7 @@ def task_calib(args):
         if sig is not None and sig in cache:
             res = cache[sig]
         else:
-            rs = [simulate(cfg, env, s, method, knob=knob) for s in cfg.calib["seeds"]]
-            res = {"viol_all": float(np.mean([r["viol_all"] for r in rs])),
-                   "bh_bytes": float(np.mean([r["bh_bytes"] for r in rs]))}
+            res = _calib_eval(cfg, env, method, knob)
             if sig is not None:
                 cache[sig] = res
         rows.append({"env": env, "method": method, "amax_ratio": ratio, "knob": knob, "signature": sig or "",
@@ -205,13 +296,15 @@ def task_calib(args):
 
 
 def choose_knob(rows, eps):
-    """위반율 <= eps 중 백홀이 가장 작은 값. 없으면 위반율이 가장 작은 값."""
-    ok = [r for r in rows if float(r["viol_all"]) <= eps]
+    """제약 지표 <= eps 중 백홀이 가장 작은 값. 없으면 제약 지표가 가장 작은 값.
+    지표는 CALIB_METRIC(viol: 위반 시간 비율과 총 백홀, late32: 계층 3·2 늦은 첫 수신 최댓값과 계층 3·2 백홀)."""
+    c_con, c_cost = CALIB_COLS
+    ok = [r for r in rows if float(r[c_con]) <= eps]
     if ok:
-        best = min(ok, key=lambda r: (float(r["bh_bytes"]), float(r["knob"])))
+        best = min(ok, key=lambda r: (float(r[c_cost]), float(r["knob"])))
     else:
-        best = min(rows, key=lambda r: (float(r["viol_all"]), float(r["bh_bytes"])))
-    return float(best["knob"]), float(best["viol_all"]), bool(ok)
+        best = min(rows, key=lambda r: (float(r[c_con]), float(r[c_cost])))
+    return float(best["knob"]), float(best[c_con]), bool(ok)
 
 
 def read_csv(path):
@@ -246,20 +339,22 @@ def write_calib_summary(cfg, envs, methods):
                 out.append({"env": env, "amax_ratio": ratio, "eps": eps, "knob": k, "fit_viol_all": v,
                             "meets_eps": ok})
         if out:
-            name = {"StatBound": "statbound_ca", "ReA": "rea_mult", "RSUC": "rsuc_mult"}[m]
+            name = {"StatBound": "statbound_ca", "ReA": "rea_mult", "RSUC": "rsuc_mult"}.get(m, m.lower() + "_q")
             _write_csv_atomic(CALIB / f"{name}.csv", out)
 
 
 # ---------------------------------------------------------------- 단계 4: 작업 단위
 class Unit:
-    def __init__(self, env, method, eps, seed, ratio=0.0, layers=DEFAULT_AMAX_LAYERS):
+    def __init__(self, env, method, eps, seed, ratio=0.0, layers=DEFAULT_AMAX_LAYERS, tag="", knob_free=False):
         self.env, self.method, self.eps, self.seed, self.ratio = env, method, eps, int(seed), float(ratio)
         self.layers = tuple(layers)
+        self.tag = tag                  # 실행 변형 꼬리표(var_tag)
+        self.knob_free = knob_free      # True면 조절 파일 없이 기본 수준으로 실행(민감도의 PullQ, EarlySubQ)
 
     @property
     def key(self):
         e = "none" if self.eps is None else f"{self.eps:g}"
-        return f"{self.env}__{self.method}__{e}__s{self.seed}{ratio_tag(self.ratio, self.layers)}"
+        return f"{self.env}__{self.method}__{e}__s{self.seed}{ratio_tag(self.ratio, self.layers)}{self.tag}"
 
     @property
     def dir(self):
@@ -274,7 +369,7 @@ class Unit:
         if self.done:
             return None
         knob = None
-        if self.method in CALIB_KNOB:
+        if self.method in CALIB_KNOB and not self.knob_free:
             knob, _, _ = choose_knob(read_csv(calib_file(self.env, self.method, self.ratio, self.layers)), self.eps)
         c = cfg_for(cfg, self.ratio)
         assert tuple(c.amax_layers) == self.layers, "unit layers and cfg.amax_layers differ"
@@ -283,7 +378,9 @@ class Unit:
         row = {"key": self.key, "env": self.env, "density": d, "speed_kmh": v, "method": self.method,
                "amax_ratio": self.ratio, "amax_layers": ",".join(self.layers) if self.ratio else "",
                "eps": "" if self.eps is None else self.eps, "seed": self.seed,
-               "knob": "" if knob is None else knob, **res}
+               "knob": "" if knob is None else knob, "scope": c.scope, "report_rate": c.report_rate,
+               "dbh": c.backhaul["delay_s"], "dbh_assumed": c.db_assumed, "radio_rate": c.radio["rate_bps"],
+               "fit_shift": c.fit_shift, "calib_metric": CALIB_METRIC, "sim_rev": SIM_REV, **res}
         # [U2] 단위 결과 한 행을 임시 파일 -> os.replace로 쓰고 DONE을 남긴다
         _write_csv_atomic(self.dir / "row.csv", [row])
         _atomic_write_text(self.dir / "DONE", datetime.now().isoformat())
@@ -300,14 +397,18 @@ def task_unit(args):
 
 def build_units(cfg, envs, methods, seeds, eps_list, ratios=(0.0,)):
     layers = tuple(cfg.amax_layers)
+    tag = var_tag(cfg)
+    kfree = bool(tag)      # 민감도 실행은 조절 방안을 다시 맞추지 않는다(조절 파일은 기본 설정용)
     units = []
     for ratio in ratios:
         for env in envs:
             for m in methods:
-                tunable = m in CALIB_KNOB or m.startswith("Proposed")
+                tunable = m in CALIB_KNOB or m.startswith("Proposed") or m in EPS_FIXED
                 for e in (eps_list if tunable else [None]):
                     for s in seeds:
-                        units.append(Unit(env, m, e, s, ratio, layers))
+                        if kfree and m in ("StatBound", "ReA", "RSUC"):
+                            raise ValueError("민감도 실행에는 격자 조절 방안을 넣지 않는다")
+                        units.append(Unit(env, m, e, s, ratio, layers, tag, kfree))
     return units
 
 
@@ -400,12 +501,27 @@ def main(argv=None):
                     help="비율을 적용할 계층(쉼표). 기본 T3,T4. LP1-05의 T3만 바꾸는 감도는 T3")
     ap.add_argument("--phase", default="base", choices=("base", "sens"),
                     help="base = 계층 표 값 기본 실험(먼저), sens = config amax_ratio_sweep 민감도(기본 실험 뒤)")
+    ap.add_argument("--scope", default="all", choices=("all", "l32"),
+                    help="l32 = 서버 생성 계층(T3, T2)만 갱신 대상(계층 4는 RSU가 CAM으로 직접 만든다고 둠, 12-08)")
+    ap.add_argument("--report-rate", type=float, default=1.0, help="경로를 보고하는 차량 비율(민감도)")
+    ap.add_argument("--dbh", type=float, default=None, help="백홀 단방향 지연 s(민감도)")
+    ap.add_argument("--dbh-assumed", type=float, default=None, help="RSU가 가정하는 백홀 지연 s(실제와 다를 때)")
+    ap.add_argument("--radio-rate", type=float, default=None, help="무선 전송률 bps(민감도)")
+    ap.add_argument("--fit-shift", type=int, default=0, help="학습 환경 어긋남: 밀도 순서로 옆 환경의 통계를 쓴다")
     ap.add_argument("--stop-after", default=None, help="extract|predictor|calib (시험용)")
     ap.add_argument("--max-units", type=int, default=None, help="시험용: 이 수만큼 단위를 실행하고 멈춤")
     a = ap.parse_args(argv)
+    check_not_frozen()
 
     lower_priority()                       # 주 프로세스 Idle(Linux nice 17). 작업 프로세스는 Pool initializer로 같게
-    cfg = load_config()
+    cfg = load_config().with_scope(a.scope)
+    cfg.report_rate, cfg.fit_shift = float(a.report_rate), int(a.fit_shift)
+    if a.dbh is not None:
+        cfg.backhaul["delay_s"] = float(a.dbh)
+    if a.dbh_assumed is not None:
+        cfg.backhaul["assumed_s"] = float(a.dbh_assumed)
+    if a.radio_rate is not None:
+        cfg.radio["rate_bps"] = float(a.radio_rate)
     LOGS.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=LOGS / f"run_{datetime.now():%Y%m%d}.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
@@ -446,7 +562,7 @@ def main(argv=None):
         return st.update(finished=True)
 
     # 단계 3: 비교 방안 조절 변수 역산(fit seed)
-    cal = [(cfg, e, m, ra) for ra in ratios for e in envs for m in methods if m in CALIB_KNOB]
+    cal = [(cfg, e, m, ra) for ra in ratios for e in envs for m in methods if m in CALIB_KNOB and not var_tag(cfg)]
     st.stage("calib", len(cal))
     for env, m, how in _pmap(task_calib, cal, workers):
         LOG.info("calib %s %s %s", env, m, how)

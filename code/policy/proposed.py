@@ -28,6 +28,9 @@ class LayeredProxySub(Policy):
     cam_lead0 = False     # 12-03 변형 C: CAM 계층은 빈 구간에 발행이 없으므로 push 바이트에서 앞당김 L을 0으로
     skip_rule = False     # 12-03 변형 C2: N(c0) <= 1이 과반이면 push
     arrive_end = False    # 12-03 변형 H: 첫 수신 제약(eps)으로 정한 push는 도착까지만 구독하고 체류 중에는 pull
+    force = None          # 12-08 비교 방안: "push"(EarlySubQ), "pull"(PullQ)이면 모드 판정 없이 그 모드만 쓴다
+    keep_pull = False     # 12-10 변형 K: 첫 수신 전용 구독(또는 PullQ의 사전 pull 1회) 자리에 유지 pull 요구(3)를 둔다
+    keep_kind = 3         # 12-11: ProposedDK의 유지 pull 요구 종류. 3 = 도착까지, 4 = 이탈 감지까지(ProposedDKHold)
     tunable = True
     needs_prediction = True
     sends_route = True
@@ -38,7 +41,9 @@ class LayeredProxySub(Policy):
         self.hist = {}                                       # (rsu, tid) -> 창별 예측 도착 수
         self.bin_of = {}                                     # (vid, rsu, tid) -> 창 번호
         self.level = analysis.start_quantile(self.eps)
-        self.db = eng.backhaul.delay_s
+        if self.force and self.knob is not None:     # 비교 방안의 조절 변수 = 시작(또는 사전 pull) 분위수 수준
+            self.level = float(self.knob)
+        self.db = self.cfg.db_assumed          # RSU가 가정하는 백홀 지연(기본 = 실제 값)
         self.delta = self.cfg.leave_detect_s
         self.c = self.cfg.ctrl_B
         self.cst = [analysis.layer_consts(L.rate, L.period_s, self.cfg.jitter_frac, L.publish == "poisson",
@@ -49,7 +54,13 @@ class LayeredProxySub(Policy):
         self.n_mode = np.zeros((self.nL, 2), np.int64)       # [계층, push/pull] 판정 수(도착 전 예측 판정)
         self.n_reason = np.zeros((self.nL, len(REASONS)), np.int64)
         self.n_prefetch = 0
+        self.n_keep_claim = 0                                # 유지 pull 요구를 낸 횟수(재예측마다 다시 센다)
+        self.pf_latest = {}                                  # PullQ: (요구 키, rsu, tid, 계층) -> 최신 예측 도착
         return []
+
+    def pull_valid(self, key, r, tid, li, t_hat):
+        """PullQ의 사전 pull 예약이 그 차량의 최신 예측으로 만든 것인가(도착했으면 거짓)."""
+        return self.pf_latest.get((key, r, tid, li)) == t_hat
 
     def report(self):
         out = {}
@@ -59,6 +70,8 @@ class LayeredProxySub(Policy):
             for k, r in enumerate(REASONS):
                 out[f"why_{r}_{L.name}"] = int(self.n_reason[li, k])
         out["n_prefetch"] = int(self.n_prefetch)
+        if self.keep_pull:                                   # 새 변형에만 열을 더한다(기존 방안의 row.csv 열은 그대로)
+            out["n_keep_claim"] = int(self.n_keep_claim)
         return out
 
     def _bin(self, t):
@@ -86,6 +99,13 @@ class LayeredProxySub(Policy):
 
     def _mode(self, eng, r, tid, li, t_ref, p_x, p_miss, eps_constraint, count=True):
         """[C3-a] 창 lam_w와 토픽 통계(fit seed)로 push/pull."""
+        if self.force:
+            self._why = "bytes"
+            if self.layers[li].rate <= 0:
+                return "pull"
+            if count:
+                self.n_mode[li, 0 if self.force == "push" else 1] += 1
+            return self.force
         h = self.hist.get((r, tid))
         lam_now = (h[self._bin(t_ref)] if h is not None else 0) / self.W
         # lam_hat = lam_보고 + Lambda_fit * P(아직 보고 전)(c3_boundary v3 Q4, 사용자 결정 2026-11-11).
@@ -130,16 +150,33 @@ class LayeredProxySub(Policy):
                 self._move(key, r, tid, t_hat)
                 for li in range(self.nL):
                     pf, s_p, p_x, p_miss = plans[li]
+                    if self.keep_pull and self.force == "pull":
+                        # PullKeepQ: 사전 pull 1회 대신 [분위수(level) - 2 d_b, 분위수(1 - level)) 동안 유지 pull.
+                        # 유효한 요구를 끊지 않도록 unclaim 없이 claim만 낸다(set_claim이 시작 시각을 지킨다)
+                        self._mode(eng, r, tid, li, t_hat, p_x, p_miss, True)
+                        if self.layers[li].rate > 0:
+                            self.n_keep_claim += 1
+                            out.append(("claim", r, tid, li, key, s_push, deadline, 3))
+                        else:
+                            out.append(("unclaim", r, tid, li, key))
+                        continue
+                    tuned = self.force == "pull" and self.knob is not None
+                    if tuned:                      # PullQ: 조절한 분위수에서 차량당 1회(최신 예측 기준)
+                        pf, s_p = self.layers[li].rate > 0, t_hat + F_inv(self.level) - 2.0 * self.db
+                        self.pf_latest[key, r, tid, li] = t_hat
                     if self._mode(eng, r, tid, li, t_hat, p_x, p_miss, True) == "push":
                         # [C1-b] 시작 s* = t_hat + F^{-1}(eps) - 2 d_b
-                        out.append(("claim", r, tid, li, key, s_push, deadline,
-                                    int(self.arrive_end) if self._why == "eps" else 0))
+                        ae = int(self.arrive_end) if self._why == "eps" else 0
+                        if self.keep_pull and self._why == "eps":     # ProposedDK: 구독 대신 유지 pull
+                            ae = self.keep_kind
+                            self.n_keep_claim += 1
+                        out.append(("claim", r, tid, li, key, s_push, deadline, ae))
                     else:
                         # [C3-b] pull 구간: 구독하지 않고 규칙이 허락하면 도착 전 1회 prefetch, 체류 중 만료 재요청
                         out.append(("unclaim", r, tid, li, key))
                         if pf:
                             self.n_prefetch += 1
-                            out.append(("pull_at", r, tid, li, max(s_p, t), t_hat))
+                            out.append(("pull_at", r, tid, li, max(s_p, t), t_hat) + ((key,) if tuned else ()))
         return out
 
     def on_enter(self, veh, vi, rsu, t, eng):
@@ -149,8 +186,23 @@ class LayeredProxySub(Policy):
             for li in range(self.nL):
                 if self._mode(eng, rsu, tid, li, t, 0.0, 0.0, False, count=False) == "push":
                     out.append(("claim", rsu, tid, li, key, t, None))   # 늦게 온 차량도 바로 구독
+                self.pf_latest.pop((key, rsu, tid, li), None)
             self._move(key, rsu, tid, None)
         return ["fresh"] * self.nL, out
+
+
+class EarlySubQ(LayeredProxySub):
+    """12-08 비교 방안: 경로의 모든 토픽을 구독하되 시작만 오차 분위수로 늦춘다(모드 선택 없음).
+    knob = 시작 분위수 수준(없으면 eps). 도착 기한 취소와 이탈 감지 해제는 LAPS와 같다."""
+    name = "EarlySubQ"
+    force = "push"
+
+
+class PullQ(LayeredProxySub):
+    """12-08 비교 방안: 구독 없이 PullOnly에 오차 분위수 사전 pull만 더한다(모드 선택 없음).
+    knob = 사전 pull 분위수 수준(없으면 LAPS의 prefetch 규칙 그대로: 오차 폭 <= 유효 시간일 때만 eps/2에서)."""
+    name = "PullQ"
+    force = "pull"
 
 
 class LayeredProxySubMean(LayeredProxySub):
@@ -192,7 +244,54 @@ class LayeredProxySubD(LayeredProxySub):
     arrive_end = 2
 
 
+class LayeredProxySubDK(LayeredProxySubD):
+    """12-10 변형 DK(LAPS-keep): D와 같되, 첫 수신 제약(사유 eps)으로 구독을 열던 자리에서 구독 대신 유지 pull을 쓴다.
+    구독 시작 시각(분위수 - 2 d_b)에 PullReq를 보내고, 도착 또는 도착 기한까지 사본이 한도에 닿기 전에 다시 pull한다
+    (net/rsu.py 요구 종류 3). 토픽에 다른 차량이 있으면 그 만료 전 재요청에 맡긴다. 바이트로 고른 구독과 진입 뒤는 D와 같다."""
+    name = "ProposedDK"
+    keep_pull = True
+
+
+class PullKeepQ(PullQ):
+    """12-10 비교 방안: PullQ와 같되(구독 없음, 수준 하나 조절) 사전 pull 1회 대신 유지 pull을 쓴다.
+    knob = 유지 시작 분위수 수준(없으면 eps). 유지 구간 = [분위수(level) - 2 d_b, 분위수(1 - level))."""
+    name = "PullKeepQ"
+    keep_pull = True
+
+
 class LayeredProxySubDMean(LayeredProxySubD):
     """12-07 G7 ablation을 D 기준으로: D와 같고 구독 시작만 평균 예측(start_mean)."""
     name = "ProposedDMean"
+    start_mean = True
+
+
+class LayeredProxySubDKMean(LayeredProxySubDK):
+    """12-11 ablation(논문 이름 LAPS-mean): DK와 같고 유지 pull의 시작 시각만 평균 예측 - 2 d_b(start_mean).
+    도착 기한(분위수 1 - eps), 모드 판정, 사전 pull은 DK와 같다(ProposedDMean이 ProposedD에 하는 변경과 같다)."""
+    name = "ProposedDKMean"
+    start_mean = True
+
+
+class LayeredProxySubDKHold(LayeredProxySubDK):
+    """12-11 ablation(LAPS-hold): DK와 같고 유지 pull 요구가 도착으로 끝나지 않고 이탈 감지까지 유효하다
+    (net/rsu.py 요구 종류 4). 도착 전의 조건(시작 시각, 다른 차량이 있으면 양보, 도착 기한)은 DK와 같다."""
+    name = "ProposedDKHold"
+    keep_kind = 4
+
+
+class PullKeepE(PullKeepQ):
+    """12-11 ablation(PullKeep): PullKeepQ와 같되(구독 없음, 유지 pull만) 유지 시작 수준을 조절하지 않고 eps로 고정한다.
+    run.py가 조절 값(knob)을 주지 않으므로 setup의 수준 = start_quantile(eps)가 그대로 쓰인다."""
+    name = "PullKeepE"
+
+    def setup(self, eng):
+        if self.knob is not None:
+            raise ValueError("PullKeepE는 조절 값을 받지 않는다(수준 = eps)")
+        return super().setup(eng)
+
+
+class PullKeepEMean(PullKeepE):
+    """12-14 ablation(LP1-25 (나), 제안 방안 = PullKeepE 기준): PullKeepE와 같고 유지 pull의 시작 시각만
+    평균 예측 - 2 d_b(start_mean). 유지의 끝(분위수 1 - eps)과 대상 토픽(발행이 있는 모든 토픽)은 같다."""
+    name = "PullKeepEMean"
     start_mean = True

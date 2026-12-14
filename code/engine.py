@@ -54,7 +54,7 @@ class Engine:
         self.seed = int(seed)
         self.n_rsu = len(ze["rsu_xy"])
         self.t_end = float(min(cfg.sim_s, ze["info"]["n_steps"]))
-        self.book = MetricBook(layers, cfg.warmup_s, self.t_end)
+        self.book = MetricBook(layers, cfg.warmup_s, self.t_end, cfg.ctrl_B)
         self.backhaul = Backhaul(cfg.backhaul["delay_s"], cfg, self.book)
         self.radio = [cfg.radio_delay(li) for li in range(len(layers))]
         toff0, tedge0 = ze["topic_off"], ze["topic_edge"]
@@ -89,6 +89,11 @@ class Engine:
                                  off[g], off[g + 1], self) for g in range(len(ze["veh_vid"]))]
         for vi, g in enumerate(self.vis_veh):
             self.vehicles[g].visits.append(vi)
+        # 경로 보고율 민감도(12-08): 보고하지 않는 차량은 RouteReport, 예측 갱신 없이 진입 때 처음 알려진다
+        rr = float(getattr(cfg, "report_rate", 1.0))
+        nveh = len(self.vehicles)
+        self.reports = (np.ones(nveh, bool) if rr >= 1.0
+                        else np.random.default_rng([self.seed, 20261208]).random(nveh) < rr)
         # 수요 = (방문, 토픽), 수요 끝 시각
         dv, dt, de = [], [], []
         self.vis_dem = []
@@ -231,6 +236,8 @@ class Engine:
             self.rsus[r].on_expire(tid, li, token, t)
         elif kind == self.ROUTE:
             veh = self.vehicles[data[0]]
+            if not self.reports[veh.g] and pol.name != "Oracle":
+                return
             if pol.sends_route:
                 n = veh.j1 - veh.j0
                 if n:
@@ -246,7 +253,7 @@ class Engine:
             veh.enter(vi)
             modes, dec = pol.on_enter(veh, vi, r, t, self)
             k = int(self.vis_k[vi])
-            if pol.needs_prediction and k >= 0:
+            if pol.needs_prediction and k >= 0 and self.reports[veh.g]:
                 self.send_pred_update(veh, t, k)
                 dec += pol.on_prediction_update(
                     veh, t, self.predictions(veh, t, float(self.plan_s_in[k]), float(self.vis_v_in[vi]), k + 1), self)
@@ -257,7 +264,7 @@ class Engine:
             veh = self.vehicles[self.vis_veh[vi]]
             veh.leave(vi)
             k = int(self.vis_k[vi])
-            if pol.needs_prediction and k >= 0:
+            if pol.needs_prediction and k >= 0 and self.reports[veh.g]:
                 self.send_pred_update(veh, t, k)
                 self.apply_decisions(pol.on_prediction_update(
                     veh, t, self.predictions(veh, t, float(self.plan_s_out[k]), float(self.vis_v_out[vi]), k + 1),
@@ -272,7 +279,10 @@ class Engine:
             vi, d, tid = data
             self.rsus[int(self.vis_rsu[vi])].on_vehicle_leave(int(self.vis_vid[vi]), [(d, tid)], t)
         elif kind == self.PULL_AT:
-            r, tid, li, t_hat = data
+            r, tid, li, t_hat = data[:4]
+            # 요구 키가 붙은 예약(PullQ)은 그 차량의 최신 예측으로 만든 것만 실행한다(재예측마다 쌓이지 않게)
+            if len(data) > 4 and not pol.pull_valid(data[4], r, tid, li, t_hat):
+                return
             self.rsus[r].prefetch(tid, li, t, t_hat)
 
     def apply_decisions(self, decisions, t):
@@ -288,8 +298,8 @@ class Engine:
                 _, r, tid, li, vid = d
                 self.rsus[r].drop_claim(tid, li, vid, t)
             elif kind == "pull_at":
-                _, r, tid, li, tp, t_hat = d
-                self.push(max(tp, t), self.PULL_AT, (r, tid, li, t_hat))
+                _, r, tid, li, tp, t_hat = d[:6]
+                self.push(max(tp, t), self.PULL_AT, (r, tid, li, t_hat) + tuple(d[6:7]))
             else:
                 raise ValueError(f"unknown decision {kind}")
 

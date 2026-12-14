@@ -92,6 +92,10 @@ class SimConfig:
     prefetch_valid: str = "worst_or_quantile"
     phase_axes: str = "amax_ratio,sigma_over_H"
     sweep_envs: str = "all"
+    # 12-08 재설정(paper_design/09): 실행 변형. 기본값이면 이전 결과와 같다
+    scope: str = "all"              # all | l32(계층 4를 RSU가 CAM으로 직접 만든다고 두고 서버 갱신에서 뺀다)
+    report_rate: float = 1.0        # 경로를 보고하는 차량 비율(민감도)
+    fit_shift: int = 0              # 학습 환경 어긋남: 밀도 순서로 이만큼 옆 환경의 F_h, 통계를 쓴다(민감도)
 
     @classmethod
     def from_md(cls, path=CONFIG_MD):
@@ -166,17 +170,34 @@ class SimConfig:
         c = copy.deepcopy(self)
         c.amax_ratio = float(ratio)
         for L in c.layers:
-            if L["name"] in c.amax_layers:
+            if L["name"] in c.amax_layers and L["period_s"] > 0:
                 L["a_max_s"] = float(ratio) * L["period_s"]
         return c
+
+    def with_scope(self, scope):
+        """scope = l32: T4를 갱신 없는 계층(주기 0, 한도 없음)으로 바꾼 사본. 계층 첨자는 그대로 둔다."""
+        if scope not in ("all", "l32"):
+            raise ValueError(f"bad scope {scope}")
+        c = copy.deepcopy(self)
+        c.scope = scope
+        if scope == "l32":
+            for L in c.layers:
+                if L["name"] == "T4":
+                    L["period_s"], L["a_max_s"], L["publish"] = 0.0, math.inf, "periodic_jitter"
+        return c
+
+    @property
+    def db_assumed(self):
+        """RSU가 가정하는 백홀 지연(기본 = 실제 값). 지연 어긋남 민감도에서만 다르다."""
+        return self.backhaul.get("assumed_s", self.backhaul["delay_s"])
 
     def pull_lead_s(self, layer_idx):
         """만료 전 요청 여유 g(pull.lead).
         rtt_radio = 백홀 왕복 + 무선 처리 + 전송(2 d_b + tau_r, 사용자 결정), rtt = 2 d_b + 처리, none = 0."""
         if self.pull_lead == "rtt_radio":
-            return 2.0 * self.backhaul["delay_s"] + self.radio_delay(layer_idx)
+            return 2.0 * self.db_assumed + self.radio_delay(layer_idx)
         if self.pull_lead == "rtt":
-            return 2.0 * self.backhaul["delay_s"] + self.radio["proc_s"]
+            return 2.0 * self.db_assumed + self.radio["proc_s"]
         return 0.0
 
     def radio_delay(self, layer_idx):

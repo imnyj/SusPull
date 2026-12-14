@@ -17,11 +17,12 @@ import numpy as np
 from net.messages import Data, Notify, PullReq, Subscribe, Unsubscribe
 
 INF = math.inf
+KEEP = (3, 4)      # 유지 pull 요구 종류: 3 = 도착까지(ProposedDK, PullKeepQ), 4 = 이탈 감지까지(ProposedDKHold)
 
 
 class _Topic:
     __slots__ = ("pull_t", "pull_g", "intervals", "per_t", "per_g", "pending", "longpoll", "waiters",
-                 "claims", "n_active", "subscribed", "exp_token", "done_at")
+                 "claims", "n_active", "subscribed", "exp_token", "done_at", "n_keep")
 
     def __init__(self):
         self.pull_t, self.pull_g = [], []
@@ -35,6 +36,7 @@ class _Topic:
         self.subscribed = False
         self.exp_token = 0
         self.done_at = None          # 도착 사건(PULL_DONE)을 예약한 pull 도착 시각
+        self.n_keep = 0              # 12-10 유지 pull 요구(arrive_end == 3) 중 지금 유효한 수
 
 
 class RsuBroker:
@@ -157,6 +159,12 @@ class RsuBroker:
             gen = pl[j] if j < len(pl) else INF              # 다음 판(Publisher.next_version과 같음)
             send = gen
             tp.longpoll = True
+            if gen == INF:
+                # 12-11: 발행 배열 끝까지 다음 판이 없다(실행 구간 안에는 새 판이 생기지 않는다). 요청은 서버에 걸린 채
+                # 남고 답(Data, Notify)은 오지 않는다. 예전에는 Notify로 바로 답해, 한도를 넘긴 사본을 본 만료 확인이
+                # 백홀 왕복마다 PullReq를 다시 보냈다(paper_design/14 A-2, 17). pending = INF이면 pull이 새 요청을 막는다
+                tp.pending = INF
+                return
         if gen > held and math.isfinite(send):
             self.bh.send(send, Data, li)
             arr = send + self.db
@@ -187,7 +195,8 @@ class RsuBroker:
     def _ensure_done(self, tid, li):
         """기다리는 수요가 생겼는데 진행 중 pull의 도착 사건이 없으면 만든다(만료 사슬 단축용)."""
         tp = self.topics[tid, li]
-        if tp.pending is not None and tp.pending > self.eng.now and tp.done_at != tp.pending:
+        if (tp.pending is not None and tp.pending > self.eng.now and tp.done_at != tp.pending
+                and math.isfinite(tp.pending)):          # 답이 오지 않는 걸어 둔 요청에는 도착 사건이 없다
             tp.done_at = tp.pending
             self.eng.push(tp.pending, self.eng.PULL_DONE, (self.rid, tid, li))
 
@@ -203,9 +212,11 @@ class RsuBroker:
         if t < ts:
             return False
         if self._present(tid, key):
-            return not c[5]          # arrive_end(12-03 변형 H): 도착하면 구독 요구를 끝내고 pull로 넘긴다
-        if c[5] == 2 and self.present[tid]:
+            # arrive_end(12-03 변형 H): 도착하면 구독 요구를 끝내고 pull로 넘긴다. 종류 4(12-11)는 이탈 감지까지 유효
+            return not c[5] or c[5] == 4
+        if c[5] >= 2 and self.present[tid]:
             return False             # 변형 D: 다른 차량이 있으면 그 pull 갱신이 사본을 유지하므로 구독하지 않는다
+                                     # (유지 pull 요구 3도 같다: 이미 도는 만료 전 재요청과 겹치지 않게 한다)
         if left:
             return False
         return te is None or t < te
@@ -216,7 +227,14 @@ class RsuBroker:
         if c is None:
             return
         act = self._active(c, tid, key, t)
-        if act != c[3]:
+        if act != c[3] and c[5] in KEEP:
+            # 12-10 유지 pull(ProposedDK, PullKeepQ): 구독 대신 도착 전 구간에 만료 전 재요청 pull로 사본을 유지한다
+            c[3] = act
+            tp.n_keep += 1 if act else -1
+            if act and tp.n_keep == 1:
+                # 종류 4가 차량이 이미 와 있는 동안 유효해지면 시작 pull 없이 만료 확인만 잇는다(종류 3은 여기 오지 않는다)
+                self._keep_start(tid, li, t, first=t <= c[0] and not self._present(tid, key))
+        elif act != c[3]:
             c[3] = act
             tp.n_active += 1 if act else -1
             if act and tp.n_active == 1 and not tp.subscribed:
@@ -228,17 +246,44 @@ class RsuBroker:
             del tp.claims[key]
 
     def _eval_d(self, tid, t):
-        """변형 D: 토픽의 차량 유무가 바뀌면 D 요구(arrive_end == 2)를 다시 판정한다."""
+        """변형 D: 토픽의 차량 유무가 바뀌면 D 요구(arrive_end == 2)와 유지 pull 요구(3)를 다시 판정한다."""
         for li in range(len(self.layers)):
             tp = self.topics[tid, li]
-            for k in [k for k, c in tp.claims.items() if c[5] == 2]:
+            for k in [k for k, c in tp.claims.items() if c[5] >= 2]:
                 self._eval(tid, li, k, t)
+
+    def _keep_start(self, tid, li, t, first):
+        """유지 pull 시작(유효한 유지 요구가 0 -> 1). 요구의 시작 시각이면 PullReq를 보낸다(진행 중 pull이 있으면
+        합친다). 다른 차량이 떠나 뒤늦게 유효해진 경우에는 사본이 만료 문턱 안이면 보내지 않고 만료 확인만 잇는다.
+        그 뒤의 재요청은 arm_expiry, on_expire가 차량이 있을 때와 같은 시각 규칙(g + A - lead)으로 한다."""
+        tp = self.topics[tid, li]
+        if tp.subscribed:                 # 다른 요구의 구독이 사본을 유지한다(해제 때 arm_expiry가 잇는다)
+            return
+        g = self.copy_gen(tid, li, t)
+        A = self.layers[li].a_max
+        if not math.isfinite(A):
+            return
+        if first or g == -INF or t - g >= A - self.eng.lead[li] - 1e-9:
+            self.pull(tid, li, t, longpoll=self.eng.hold[li] and not first)
+            if (tp.pending is not None and tp.pending > t and self.eng.fast_chain and math.isfinite(tp.pending)
+                    and tp.done_at != tp.pending and not self.eng.expiry_off):
+                # 답이 닿는 시각에 만료 확인을 건다(on_expire의 '진행 중 pull에 합침'과 같은 처리).
+                # 이미 날아가던 pull에 합친 경우에도 그 뒤 재요청 사슬이 이어지게 한다
+                tp.exp_token += 1
+                self.eng.push(tp.pending, self.eng.EXPIRE, (self.rid, tid, li, tp.exp_token))
+        else:
+            self.arm_expiry(tid, li, t)
 
     def set_claim(self, tid, li, key, ts, te, t, arrive_end=0):
         """vid의 구독 요구를 두거나 바꾼다. ts부터 이탈 감지까지, te는 도착 기한(None = 기한 없음).
         확인할 시각과 토큰을 돌려준다."""
         tp = self.topics[tid, li]
         old = tp.claims.get(key)
+        if old is not None and old[3] and (old[5] in KEEP) != (int(arrive_end) in KEEP):
+            # 유효한 요구의 종류가 바뀐다(유지 pull <-> 구독): 이전 요구를 끝내고 새로 둔다(토큰과 이탈 표시는 잇는다)
+            keep = [old[0], old[1], old[2], False, old[4], old[5]]
+            self.drop_claim(tid, li, key, t)
+            old = keep
         token = (old[4] + 1) if old else 0
         if old is not None and old[3]:          # 이미 시작한 예약은 시작 시각을 당기거나 늦추지 않는다(c3 4절)
             ts = old[0]
@@ -251,7 +296,9 @@ class RsuBroker:
         c = tp.claims.get(key)
         if c is None:
             return
-        if c[3]:
+        if c[3] and c[5] in KEEP:
+            tp.n_keep -= 1               # 유지 pull 요구: 보낼 메시지 없이 끝난다(만료 확인은 on_expire가 멈춘다)
+        elif c[3]:
             c[3] = False
             tp.n_active -= 1
             if tp.n_active == 0 and tp.subscribed:
@@ -297,12 +344,13 @@ class RsuBroker:
         self.arm_expiry(tid, li, t)
 
     def arm_expiry(self, tid, li, t):
-        """[X1] 구독하지 않은 토픽에 수요가 있으면, 사본(=차량 보유 판)이 한도에 닿는 시각에 확인을 예약한다."""
+        """[X1] 구독하지 않은 토픽에 수요(또는 유효한 유지 pull 요구)가 있으면, 사본(=차량 보유 판)이 한도에
+        닿는 시각에 확인을 예약한다."""
         if self.eng.expiry_off:
             return
         tp = self.topics[tid, li]
         A = self.layers[li].a_max
-        if tp.subscribed or not self.present[tid] or not math.isfinite(A):
+        if tp.subscribed or not (self.present[tid] or tp.n_keep) or not math.isfinite(A):
             return
         g = self.copy_gen(tid, li, t)
         if g == -INF:
@@ -314,7 +362,7 @@ class RsuBroker:
     def on_expire(self, tid, li, token, t):
         """[X2] 보유 판이 한도에 닿음: 정책이 정한 대로 다시 요청(새 판이 없으면 생길 때까지 기다림)."""
         tp = self.topics[tid, li]
-        if token != tp.exp_token or tp.subscribed or not self.present[tid]:
+        if token != tp.exp_token or tp.subscribed or not (self.present[tid] or tp.n_keep):
             return
         A = self.layers[li].a_max
         g = self.copy_gen(tid, li, t)
@@ -323,7 +371,7 @@ class RsuBroker:
         if tp.pending is not None and tp.pending > t:
             # 진행 중 pull에 합침(정책 판정 없이). 완료 때 다시 확인한다.
             # 같은 시각(pending == t)이면 도착한 것으로 보고 합치지 않는다(같은 시각 무한 재예약 방지)
-            if self.eng.fast_chain and tp.done_at != tp.pending:
+            if self.eng.fast_chain and tp.done_at != tp.pending and math.isfinite(tp.pending):
                 tp.exp_token += 1
                 self.eng.push(tp.pending, self.eng.EXPIRE, (self.rid, tid, li, tp.exp_token))
             return
@@ -382,6 +430,10 @@ class RsuBroker:
                     ch = self.first_change_after(tid, li, t, INF)
                     if ch is not None:
                         self.eng.tf[d, li] = ch + rd[li]
+                elif have and tp.longpoll and tp.pending == INF:
+                    # 12-11: 답이 오지 않는 걸어 둔 요청(서버에 더 새 판이 없고 실행 구간 안에 생기지도 않는다).
+                    # 진입 모드가 pull이어도 그 요청에 합쳐 기다리지 않고 사본을 준다
+                    self.eng.tf[d, li] = t + rd[li]
                 else:
                     tp.waiters.append((d, t))
                     self.pull(tid, li, t)

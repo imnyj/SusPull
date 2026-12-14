@@ -72,8 +72,9 @@ def age_integrals(tl_t, tl_g, a, b, tf, A, tl_next=None):
 
 
 class MetricBook:
-    def __init__(self, layers, t0, t1):
+    def __init__(self, layers, t0, t1, ctrl_B=None):
         self.layers = layers
+        self.ctrl_B = ctrl_B
         self.t0, self.t1 = float(t0), float(t1)
         nL = len(layers)
         self.bh_bytes = np.zeros(nL)
@@ -81,6 +82,8 @@ class MetricBook:
         self.bh_msgs = np.zeros(nL, np.int64)
         self.sig_msgs = {k: 0 for k in SIGNAL_KINDS}
         self.sig_bytes = {k: 0 for k in SIGNAL_KINDS}
+        self.sig_layer = {k: np.zeros(nL, np.int64) for k in SIGNAL_KINDS}   # 계층별 제어 메시지 수(12-08)
+        self.n_exempt = np.zeros(nL, np.int64)     # 서버에도 신선한 판이 없어 늦음에서 뺀 진입 수
         self.dwell = np.zeros(nL)
         self.viol = np.zeros(nL)
         self.age_int = np.zeros(nL)
@@ -108,8 +111,10 @@ class MetricBook:
         if self.in_window(t):
             self.sig_msgs[kind] += count
             self.sig_bytes[kind] += nbytes
-            if kind == "PullReq" and layer is not None:
-                self.pull_req[layer] += count
+            if layer is not None:
+                self.sig_layer[kind][layer] += count
+                if kind == "PullReq":
+                    self.pull_req[layer] += count
 
     # [M1] 판 시간표로 방문별 AoI 톱니를 적분해 위반 시간과 평균 AoI를 더한다
     def on_age_segment(self, layer, tl_t, tl_g, t_in, t_out, tf, floor_tl=None, tl_next=None):
@@ -140,6 +145,7 @@ class MetricBook:
             ok &= np.asarray(fresh_at_entry, bool)
         if exempt is not None:   # 서버에도 신선한 판이 없던 진입(engine 서버 하한)은 늦음에서 뺀다
             ok |= np.asarray(exempt, bool)
+            self.n_exempt[layer] += int((m & np.asarray(exempt, bool)).sum())
         self.n_late[layer] += int((m & ~ok).sum())
         self.n_first[layer] += int(m.sum())
         self.first_delay[layer].extend((tf[got] - t_in[got]).tolist())
@@ -165,6 +171,14 @@ class MetricBook:
             out[f"norecv_{n}"] = self.n_noreceive[li] / nv if nv else math.nan
             out[f"late_{n}"] = self.n_late[li] / self.n_first[li] if self.n_first[li] else math.nan
             out[f"pullreq_{n}"] = int(self.pull_req[li])
+            # 12-08: 분모와 건수(비율 구간용), 제외 사례를 분모에서 뺀 조건부 확률, 계층별 제어 메시지
+            out[f"n_first_{n}"] = int(self.n_first[li])
+            out[f"n_late_{n}"] = int(self.n_late[li])
+            out[f"n_exempt_{n}"] = int(self.n_exempt[li])
+            den = int(self.n_first[li] - self.n_exempt[li])
+            out[f"latec_{n}"] = self.n_late[li] / den if den > 0 else math.nan
+            for k in SIGNAL_KINDS:
+                out[f"sig_{k}_{n}"] = int(self.sig_layer[k][li])
             if L.finite:
                 fin.append(vr)
         out["bh_bytes"] = float(self.bh_bytes.sum())
@@ -178,4 +192,15 @@ class MetricBook:
         for k in SIGNAL_KINDS:
             out[f"sig_{k}"] = int(self.sig_msgs[k])
         out["dwell_s"] = float(self.dwell[0])
+        # 12-08 재설정 지표(서버 생성 계층 T3, T2): 백홀 = Data + 그 계층의 제어 메시지 + RouteReport + PredUpdate
+        idx = [li for li, L in enumerate(self.layers) if L.name in ("T2", "T3")]
+        if idx:
+            n_ctrl = sum(int(self.sig_layer[k][li]) for k in SIGNAL_KINDS for li in idx)
+            cb = self.ctrl_B if self.ctrl_B is not None else 0
+            out["bh32_data"] = float(sum(self.bh_bytes[li] for li in idx))
+            out["bh32_ctrl"] = float(cb * n_ctrl)
+            out["bh32_route"] = float(self.sig_bytes["RouteReport"] + self.sig_bytes["PredUpdate"])
+            out["bh32_bytes"] = out["bh32_data"] + out["bh32_ctrl"] + out["bh32_route"]
+            lc = [out[f"latec_{self.layers[li].name}"] for li in idx]
+            out["late32_max"] = float(np.nanmax(lc)) if not all(math.isnan(x) for x in lc) else math.nan
         return out

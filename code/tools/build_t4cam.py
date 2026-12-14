@@ -65,7 +65,7 @@ def load_rates(env, seed):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mob-root", required=True, help="SUMO trajectory root (same as mobility.root in config.md)")
+    ap.add_argument("--mob-root", default="D:/ReSwipe/mobility_v2/g9x500/krauss")
     ap.add_argument("--seeds", default="1,2,3,4,5,11,12,13,14,15")
     ap.add_argument("--envs", default="")
     ap.add_argument("--workers", type=int, default=4)
