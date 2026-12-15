@@ -37,6 +37,10 @@ The aggregated CSV files use the names of the paper in the column `method`.
 
 `data/summary/v5_summary.csv` holds one row per scheme, target, and variation, pooled over 98 environments and 5 evaluation seeds. `v5_pairs_vs_laps.csv` holds the paired backhaul differences against SusPull with bootstrap intervals (the file name is historical). `v5_by_env.csv` holds one row per environment, and `v5_viol.csv` the violation time ratio and the first receipt delay.
 
+## Real road network (LuST)
+
+The supplementary experiment on a real road network uses the Luxembourg SUMO Traffic (LuST) scenario (L. Codeca et al., IEEE Intell. Transp. Syst. Mag., 2017; https://github.com/lcodeca/LuSTScenario, MIT license, commit 5edb7ec), which is not included here. Set the environment variable `LUST_DIR` to its `scenario` directory. The scripts in `code/tools/real_road/` cut a 3 x 3 km window of the city center with 18 RSUs at signalized intersections, record 08:00 to 09:00 with SUMO 1.26.0 at two demand levels, and run the same schemes and tuning as on the grid (`build_lust.py`, `run_lust.py`, then `etc/scripts/summarize_lust.py`). The RSU layout is in `data/summary/lust_rsu_layout.json`, and the aggregated results are in `data/summary/lust_summary.csv`, `lust_pairs.csv`, and `lust_calib.csv`. LuST was validated with SUMO 0.26, so the mobility produced with newer versions is not validated.
+
 ## Requirements
 
 Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Install the dependencies with
