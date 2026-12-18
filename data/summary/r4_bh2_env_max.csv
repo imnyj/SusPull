@@ -1,0 +1,7 @@
+method,bh_dist,env_latec32_max,worst_env,n_env_over_0.01
+Oracle,exp,1.355785135171778e-05,d50_v70,0
+Oracle,fixed,1.355785135171778e-05,d50_v70,0
+Oracle,sgamma,0.0,,0
+OraclePull,exp,0.0,,0
+OraclePull,fixed,2.711570270343556e-05,d50_v70,0
+OraclePull,sgamma,1.3747594171020071e-05,d50_v70,0

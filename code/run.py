@@ -36,7 +36,7 @@ from policy.baselines import BASELINES, StatBound  # noqa: E402
 from policy.proposed import (EarlySubQ, LayeredProxySub, LayeredProxySubC, LayeredProxySubC2,  # noqa: E402
                              LayeredProxySubD, LayeredProxySubDK, LayeredProxySubDKHold, LayeredProxySubDKMean,
                              LayeredProxySubDMean, LayeredProxySubH, LayeredProxySubHo, LayeredProxySubMean,
-                             PullKeepE, PullKeepEMean, PullKeepQ, PullQ)
+                             PullKeepE, PullKeepEHalf, PullKeepEMean, PullKeepEMeanHalf, PullKeepQ, PullQ)
 from scenario import DATA, Scenario, list_scenarios, parse_env  # noqa: E402
 
 
@@ -62,8 +62,13 @@ EXTRA_METHODS = ["ProposedMean", "ProposedC", "ProposedH", "ProposedHo", "Propos
                  "PullQ", "EarlySubQ",   # 아래 둘은 12-10 유지 pull 변형(끝에 더해 기존 방안의 rng 첨자를 지킨다)
                  "ProposedDK", "PullKeepQ",   # G7 ablation, --methods로만 실행(기본 실행과 rng 첨자에 영향 없음)
                  "ProposedDKMean", "ProposedDKHold", "PullKeepE",   # 12-11 DK 기준 ablation(역시 끝에 더한다)
-                 "PullKeepEMean"]   # 12-14 PullKeepE 기준 평균 시작 ablation(LP1-25 (나))
-EPS_FIXED = ("PullKeepE", "PullKeepEMean")   # 조절 파일 없이 eps를 그대로 수준으로 쓰는 방안(단위 키에 eps가 붙는다)
+                 "PullKeepEMean",   # 12-14 PullKeepE 기준 평균 시작 ablation(LP1-25 (나))
+                 "OraclePull", "PullKeepEHalf", "PullKeepEMeanHalf"]   # 12-16 Round 4(paper_design/20, 끝에 더한다)
+EPS_FIXED = ("PullKeepE", "PullKeepEMean", "PullKeepEHalf", "PullKeepEMeanHalf")   # 조절 파일 없이 eps로 수준을 정하는 방안
+# 12-16 Round 4 B-3: 1이면 단위 폴더에 늦은 첫 수신 기록(first_late.npz)과 지연 손실 열을 남긴다(기존 열 값은 같다)
+FIRST_DUMP = os.environ.get("LAYEREDAOI_FIRST_DUMP", "0") == "1"
+# 12-16 확률 백홀 지연 실험: 1이면 첫 수신 지연 p50, p99, p99.9, 최댓값 열을 더한다(기존 열 값은 같다)
+EXTRA_PCT = os.environ.get("LAYEREDAOI_EXTRA_PCT", "0") == "1"
 CALIB_KNOB = {"StatBound": "statbound_ca", "ReA": "rea_mult", "RSUC": "rsuc_mult", "PullQ": "optuna", "EarlySubQ": "optuna",
               "PullKeepQ": "optuna"}
 # 12-08 새 비교 방안의 조절 변수(분위수 수준)는 optuna로 찾는다: (탐색 하한, 상한, 미리 넣는 값의 eps 배율)
@@ -120,7 +125,8 @@ def make_policy(method, cfg, layers, eps, knob, predictor, seed):
            "ProposedD": LayeredProxySubD, "ProposedDMean": LayeredProxySubDMean,
            "PullQ": PullQ, "EarlySubQ": EarlySubQ, "ProposedDK": LayeredProxySubDK, "PullKeepQ": PullKeepQ,
            "ProposedDKMean": LayeredProxySubDKMean, "ProposedDKHold": LayeredProxySubDKHold,
-           "PullKeepE": PullKeepE, "PullKeepEMean": PullKeepEMean}.get(method) or BASELINES[method]
+           "PullKeepE": PullKeepE, "PullKeepEMean": PullKeepEMean, "PullKeepEHalf": PullKeepEHalf,
+           "PullKeepEMeanHalf": PullKeepEMeanHalf}.get(method) or BASELINES[method]
     return cls(cfg, layers, eps=eps, knob=knob, predictor=predictor, rng=rng)
 
 
@@ -156,6 +162,9 @@ def var_tag(cfg):
         t += f"__db{cfg.backhaul['delay_s']:g}"
     if "assumed_s" in cfg.backhaul:
         t += f"__dba{cfg.backhaul['assumed_s']:g}"
+    if cfg.backhaul.get("dist", "fixed") != "fixed":    # 12-16 확률 백홀 지연(net/backhaul.py)
+        b = cfg.backhaul
+        t += f"__bh{b['dist']}_b{1000 * b['base_s']:g}" + (f"_k{b['shape']:g}" if b["dist"] == "sgamma" else "")
     if abs(cfg.radio["rate_bps"] - 50e6) > 1:
         t += f"__rate{cfg.radio['rate_bps'] / 1e6:g}M"
     if cfg.fit_shift:
@@ -190,7 +199,10 @@ def simulate(cfg, env, seed, method, eps=None, knob=None):
     stats = load_topic_stats(stats_file(fe, cfg))
     t = time.time()
     cam = load_rates(env, seed) if any(L.publish == "cam" for L in layers) else None
-    out = Engine(cfg, layers, ze, pol, pred, seed, stats=stats, cam=cam).run()
+    eng = Engine(cfg, layers, ze, pol, pred, seed, stats=stats, cam=cam)
+    eng.record_first = FIRST_DUMP
+    eng.extra_pct = EXTRA_PCT
+    out = eng.run()
     out["wall_s"] = time.time() - t
     out["rss_MB"], out["peak_MB"] = _mem_mb()
     return out
@@ -374,6 +386,12 @@ class Unit:
         c = cfg_for(cfg, self.ratio)
         assert tuple(c.amax_layers) == self.layers, "unit layers and cfg.amax_layers differ"
         res = simulate(c, self.env, self.seed, self.method, eps=self.eps, knob=knob)
+        late_rec = res.pop("_first_late", None)
+        if late_rec is not None:          # B-3 기록(LAYEREDAOI_FIRST_DUMP=1): DONE보다 먼저 쓴다
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.dir / "first_late.tmp.npz"
+            np.savez_compressed(tmp, **late_rec)
+            os.replace(tmp, self.dir / "first_late.npz")
         d, v = parse_env(self.env)
         row = {"key": self.key, "env": self.env, "density": d, "speed_kmh": v, "method": self.method,
                "amax_ratio": self.ratio, "amax_layers": ",".join(self.layers) if self.ratio else "",
@@ -507,6 +525,10 @@ def main(argv=None):
     ap.add_argument("--dbh", type=float, default=None, help="백홀 단방향 지연 s(민감도)")
     ap.add_argument("--dbh-assumed", type=float, default=None, help="RSU가 가정하는 백홀 지연 s(실제와 다를 때)")
     ap.add_argument("--radio-rate", type=float, default=None, help="무선 전송률 bps(민감도)")
+    ap.add_argument("--bh-dist", default="fixed", choices=("fixed", "exp", "sgamma"),
+                    help="12-16 백홀 지연 분포: 기저 + 지수 또는 감마 꼬리(평균 = --dbh 또는 0.010 s)")
+    ap.add_argument("--bh-base", type=float, default=0.005, help="확률 백홀 지연의 고정 기저 s")
+    ap.add_argument("--bh-shape", type=float, default=0.5, help="sgamma 꼬리의 모양 모수")
     ap.add_argument("--fit-shift", type=int, default=0, help="학습 환경 어긋남: 밀도 순서로 옆 환경의 통계를 쓴다")
     ap.add_argument("--stop-after", default=None, help="extract|predictor|calib (시험용)")
     ap.add_argument("--max-units", type=int, default=None, help="시험용: 이 수만큼 단위를 실행하고 멈춤")
@@ -522,6 +544,8 @@ def main(argv=None):
         cfg.backhaul["assumed_s"] = float(a.dbh_assumed)
     if a.radio_rate is not None:
         cfg.radio["rate_bps"] = float(a.radio_rate)
+    if a.bh_dist != "fixed":
+        cfg.backhaul.update({"dist": a.bh_dist, "base_s": float(a.bh_base), "shape": float(a.bh_shape)})
     LOGS.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=LOGS / f"run_{datetime.now():%Y%m%d}.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")

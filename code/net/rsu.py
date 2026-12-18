@@ -45,9 +45,13 @@ class RsuBroker:
         self.eng = eng
         self.cfg = eng.cfg
         self.layers = eng.layers
-        self.db = eng.backhaul.delay_s
+        self.db = eng.backhaul.delay_s     # 평균(설정) 지연. 확률 지연이면 실제 도착은 아래 sto로 뽑는다
         self.pub = eng.publisher
         self.bh = eng.backhaul
+        self.sto = getattr(eng.backhaul, "sto", None)    # 12-16 확률 백홀 지연(None = 고정, 기존 경로 그대로)
+        self._pa = {}
+        # 확률 지연에서 투시 오라클(Oracle, OraclePull)이 미리 뽑은 (요청 지연, 답 지연). 키 (tid, li, 보내는 시각)
+        self.force = {}
         self.n_topics = n_topics
         self.topics = {(tid, li): _Topic() for tid in range(n_topics) for li in range(len(self.layers))}
         self.present = [dict() for _ in range(n_topics)]     # tid -> {vid: 수요 번호}
@@ -63,6 +67,14 @@ class RsuBroker:
             pl = self._pl[tid, li] = self.pubs(tid, li).tolist()
         return pl
 
+    def parr(self, tid, li):
+        """확률 지연일 때 구독 push의 RSU 도착 시각(발행 배열과 같은 길이, 비감소). (numpy, list)"""
+        pa = self._pa.get((tid, li))
+        if pa is None:
+            a = self.sto.push_arrivals(self.pubs(tid, li), self.rid, tid, li)
+            pa = self._pa[tid, li] = (a, a.tolist())
+        return pa
+
     # ---------- 사본 조회 ----------
     def copy_gen(self, tid, li, t):
         """시각 t에 RSU가 가진 판의 생성 시각(없으면 -inf)."""
@@ -76,7 +88,20 @@ class RsuBroker:
                 i = bisect.bisect_right(pt, t) - 1
                 if i >= 0:
                     g = tp.pull_g[i]
-        if tp.intervals:
+        if tp.intervals and self.sto is not None:
+            pubs = self.plist(tid, li)
+            pal = self.parr(tid, li)[1]
+            jt = bisect.bisect_right(pal, t) - 1               # t까지 도착한 마지막 push(도착 비감소)
+            for s, e in reversed(tp.intervals):
+                if t < s:
+                    continue
+                j = jt
+                if e is not None:
+                    j = min(j, bisect.bisect_left(pubs, e) - 1)
+                if j >= 0 and pubs[j] >= s:
+                    g = max(g, pubs[j])
+                    break
+        elif tp.intervals:
             pubs = self.plist(tid, li)
             for s, e in reversed(tp.intervals):
                 hi = t - self.db
@@ -106,7 +131,14 @@ class RsuBroker:
                 break
             i += 1
         pubs = self.pubs(tid, li)
-        for s, e in tp.intervals:
+        if self.sto is not None and tp.intervals:
+            pa = self.parr(tid, li)[0]
+            jt = int(np.searchsorted(pa, t, side="right"))     # t 뒤에 도착하는 첫 push
+            for s, e in tp.intervals:
+                j = max(jt, int(np.searchsorted(pubs, max(s, g0), side="right")))
+                if j < len(pubs) and pubs[j] >= s and (e is None or pubs[j] < e):
+                    best = min(best, float(pa[j]))
+        for s, e in (tp.intervals if self.sto is None else ()):
             lo = max(s, t - self.db, g0)
             j = int(np.searchsorted(pubs, lo, side="right"))
             if j < len(pubs) and pubs[j] >= s and (e is None or pubs[j] < e):
@@ -125,9 +157,10 @@ class RsuBroker:
         """대리 구독 시작: Subscribe(보유 판 번호 포함), 새 판이 있으면 Data 답."""
         tp = self.topics[tid, li]
         tp.subscribed = True
-        ts = self.bh.send(t, Subscribe, li)
+        f = self._take_force(tid, li, t)
+        ts = self.bh.send(t, Subscribe, li, delay=None if f is None else f[0])
         tp.intervals.append([ts, None])
-        self._reply(tid, li, t, ts, longpoll=False)
+        self._reply(tid, li, t, ts, longpoll=False, down=None if f is None else f[1])
 
     def unsubscribe(self, tid, li, t):
         tp = self.topics[tid, li]
@@ -146,7 +179,7 @@ class RsuBroker:
         b = int(np.searchsorted(pubs, e, side="left"))
         self.bh.send_batch(pubs[a:b], Data, li)
 
-    def _reply(self, tid, li, t, ts, longpoll):
+    def _reply(self, tid, li, t, ts, longpoll, down=None):
         """서버가 ts에 최신 판을 확인한다. RSU 보유 판보다 새로우면 Data로 답한다.
         아니면 longpoll이면 다음 판이 생기는 즉시 Data로, 아니면 Notify로 답한다."""
         tp = self.topics[tid, li]
@@ -166,15 +199,22 @@ class RsuBroker:
                 tp.pending = INF
                 return
         if gen > held and math.isfinite(send):
-            self.bh.send(send, Data, li)
-            arr = send + self.db
+            arr = self.bh.send(send, Data, li, delay=down)    # 고정 지연이면 send + d_b(이전과 같다)
             # 걸어 둔 요청(T2 until_new)은 먼 미래에 도착하므로 도착 시각 순서를 지켜 끼워 넣는다
             k = bisect.bisect_right(tp.pull_t, arr)
             tp.pull_t.insert(k, arr)
             tp.pull_g.insert(k, gen)
+            if self.sto is not None:
+                # 확률 지연: 답이 순서를 바꿔 올 수 있다. RSU는 더 새 판만 남기므로 시간표의 판을 누적 최댓값으로 둔다
+                pg = tp.pull_g
+                if k > 0 and pg[k - 1] > pg[k]:
+                    pg[k] = pg[k - 1]
+                for i in range(k + 1, len(pg)):
+                    if pg[i] >= pg[k]:
+                        break
+                    pg[i] = pg[k]
         else:
-            self.bh.send(ts, Notify, li)
-            arr = ts + self.db                    # 걸어 둔 요청이 있으면 그 표시는 그대로 둔다
+            arr = self.bh.send(ts, Notify, li, delay=down)    # 걸어 둔 요청이 있으면 그 표시는 그대로 둔다
         tp.pending = arr if tp.pending is None else max(tp.pending, arr)
         if not self.eng.fast_chain or tp.waiters:
             tp.done_at = arr
@@ -239,6 +279,12 @@ class RsuBroker:
             tp.n_active += 1 if act else -1
             if act and tp.n_active == 1 and not tp.subscribed:
                 self.subscribe(tid, li, t)
+            elif act and self.force:
+                # 12-18(critic 2차 중요-1): 확률 지연의 Oracle(구독)이 이미 열린 다른 차량의 구독에 합칠 때, 그 구독의
+                # 첫 답이나 push가 자기 도착 뒤에 닿으면 미리 뽑은 지연으로 자기 요청을 따로 보낸다
+                f = self._take_force(tid, li, t)
+                if f is not None:
+                    self._own_request(tid, li, t, f)
             elif not act and tp.n_active == 0 and tp.subscribed:
                 self.unsubscribe(tid, li, t)
         if (not act and not self._present(tid, key) and t >= c[0]
@@ -316,8 +362,9 @@ class RsuBroker:
         tp = self.topics[tid, li]
         if tp.pending is not None and tp.pending > t:
             return tp.pending      # 도착 시각과 같으면 이미 도착한 것으로 본다(PULL_DONE이 같은 시각 사건보다 먼저)
-        ts = self.bh.send(t, PullReq, li)
-        self._reply(tid, li, t, ts, longpoll)
+        f = self._take_force(tid, li, t)
+        ts = self.bh.send(t, PullReq, li, delay=None if f is None else f[0])
+        self._reply(tid, li, t, ts, longpoll, down=None if f is None else f[1])
         return tp.pending
 
     def on_pull_done(self, tid, li, t):
@@ -389,18 +436,65 @@ class RsuBroker:
         g = self.copy_gen(tid, li, t)
         A = self.layers[li].a_max
         if g == -INF or (t_hat - g) > A - self.eng.lead[li]:
+            tp = self.topics[tid, li]
+            if self.force and tp.pending is not None and tp.pending > t:
+                # 확률 지연의 투시 오라클(OraclePull): 진행 중 pull에 합칠지 미리 뽑은 지연으로 따로 보낼지
+                # _own_request가 정한다(고정 지연에서는 force가 비어 이 경로를 타지 않는다). 답이 오지 않는
+                # 걸어 둔 요청(pending = INF)이면 pull이 바로 돌아가므로 미리 뽑은 지연을 버린다(critic 3차 경미-3)
+                f = self._take_force(tid, li, t)
+                if f is not None and math.isfinite(tp.pending):
+                    self._own_request(tid, li, t, f)
+                return
             self.pull(tid, li, t)
+        else:
+            self._take_force(tid, li, t)       # 보내지 않으면 미리 뽑은 지연을 버린다(critic 2차 경미-2)
+
+    def _take_force(self, tid, li, t):
+        """투시 오라클이 미리 뽑은 (요청 지연, 답 지연, 도착 tau) 하나를 꺼낸다. 같은 키에 여럿이면 넣은 순서대로
+        (critic 2차 경미-2: 같은 초에 경로를 확인한 차량끼리 덮어쓰지 않는다). 없으면 None."""
+        if not self.force:
+            return None
+        q = self.force.get((tid, li, t))
+        if not q:
+            return None
+        f = q.pop(0)
+        if not q:
+            del self.force[tid, li, t]
+        return f
+
+    def _own_request(self, tid, li, t, f):
+        """12-18 결정(critic 2차 중요-1, 중요-2): 확률 지연의 투시 오라클이 이미 진행 중인 요청(pull 답, 다른 차량
+        구독의 첫 답)이나 구독 push에 합치려 할 때의 규칙. 자기 요청을 보냈다면 서버가 t + du에 확인할 최신 판 g_own을
+        tau - 1 us에 받는다. 지금 예정된 사본(진행 중 답과 구독 push 포함)이 tau에 g_own보다 오래되었으면, 합치지 않고
+        미리 뽑은 지연으로 PullReq를 따로 보낸다(구독 상태는 그대로). 아니면 보내지 않는다. 보냈으면 True."""
+        du, dd, tau = f
+        pl = self.plist(tid, li)
+        j = bisect.bisect_right(pl, t + du)
+        g_own = pl[j - 1] if j > 0 else -INF
+        if g_own == -INF or self.copy_gen(tid, li, tau) >= g_own:
+            return False
+        ts = self.bh.send(t, PullReq, li, delay=du)
+        self._reply(tid, li, t, ts, False, down=dd)
+        return True
 
     def set_periodic(self, tid, li, fetch_t):
         """RSUC 주기 갱신: fetch 시각마다 PullReq, 서버는 새 판 여부와 무관하게 Data를 보낸다."""
         tp = self.topics[tid, li]
         fetch_t = np.asarray(fetch_t, dtype=np.float64)
         self.bh.send_batch(fetch_t, PullReq, li)
-        srv = fetch_t + self.db
+        if self.sto is None:
+            srv = fetch_t + self.db
+        else:                                   # 확률 지연: 요청과 답이 각각 지연을 뽑는다. 답은 순서대로 쌓인다
+            srv = fetch_t + self.sto.draw_n(len(fetch_t))
         self.bh.send_batch(srv, Data, li)
         pubs = self.pubs(tid, li)
         j = np.searchsorted(pubs, srv, side="right") - 1
-        tp.per_t = srv + self.db
+        if self.sto is None:
+            tp.per_t = srv + self.db
+        else:
+            o = np.argsort(srv, kind="stable")
+            srv, j = srv[o], j[o]
+            tp.per_t = np.maximum.accumulate(srv + self.sto.draw_n(len(srv)))
         tp.per_g = np.where(j >= 0, pubs[np.maximum(j, 0)], -INF)
 
     # ---------- 차량 ----------
@@ -460,10 +554,11 @@ class RsuBroker:
         tp = self.topics[tid, li]
         ts, gs = [np.asarray(tp.pull_t)], [np.asarray(tp.pull_g)]
         pubs = self.pubs(tid, li)
+        pa = self.parr(tid, li)[0] if (self.sto is not None and tp.intervals) else None
         for s, e in tp.intervals:
             a = int(np.searchsorted(pubs, s, side="left"))
             b = int(np.searchsorted(pubs, e, side="left"))
-            ts.append(pubs[a:b] + self.db)
+            ts.append(pubs[a:b] + self.db if pa is None else pa[a:b])
             gs.append(pubs[a:b])
         if tp.per_t is not None:
             ts.append(tp.per_t)

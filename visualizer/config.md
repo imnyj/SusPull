@@ -17,6 +17,7 @@
 | 11 | 204, 102, 255 | #CC66FF |
 | 12 | 255, 102, 255 | #FF66FF |
 | 13 | 255, 0, 0 | #FF0000 |
+| 14 | 64, 64, 64 | #404040 |
 
 ## 모델 배정
 
@@ -35,6 +36,8 @@
 | 11 | SusPull-mean | PullKeepEMean | 2 | #ED7D31 | h |
 | 12 | SusPull-sel | ProposedDK | 3 | #FF9966 | p |
 | 13 | SusPull-sel-sub | ProposedD | 13 | #FF0000 | > |
+| 14 | Oracle-pull | OraclePull | 14 | #404040 | H |
+
 
 
 계층 색: Layer 2 #FFC000, Layer 3 #3399FF, Layer 4 #FF5050, 제어 메시지 #70AD47.

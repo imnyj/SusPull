@@ -28,18 +28,64 @@ class EarlySub(Policy):
                 for j, r, _, _ in veh.plan() for tid in eng.plan_topics(j) for li in range(self.nL)]
 
 
+def _oracle_start(eng, r, tid, li, t, t_in):
+    """투시 오라클의 요청 시각. 고정 지연이면 t_in - 2 d_b - 1 us(이전과 같다). 확률 지연(12-16 결정, paper_design/20
+    4.2)이면 이 요청의 요청 지연과 답 지연을 지금 뽑아 시각에 반영하고, RSU가 그 요청을 보낼 때 같은 값을 쓰게 한다
+    (RsuBroker.force). 곧 오라클은 실제 도착 시각과 각 요청의 실현된 백홀 지연을 미리 안다."""
+    sto = eng.backhaul.sto
+    if sto is None:
+        return max(t, t_in - (2.0 * eng.backhaul.delay_s + 1e-6))
+    du, dd = sto.draw(), sto.draw()
+    s = max(t, t_in - (du + dd + 1e-6))
+    eng.rsus[r].force.setdefault((tid, li, s), []).append((du, dd, float(t_in)))
+    return s
+
+
 class Oracle(Policy):
-    """B5: 실제 도착 시각을 안다. 도착 2d_b 전에 구독해 도착 순간 판을 맞추고 이탈(감지)까지 유지(U3)."""
+    """B5: 실제 도착 시각을 안다. 도착 2d_b 전에 구독해 도착 순간 판을 맞추고 이탈(감지)까지 유지(U3).
+    확률 백홀 지연에서는 자기 요청과 답의 실현 지연도 안다(_oracle_start). 12-18(critic 2차 중요-1): 토픽이 이미 다른
+    차량의 구독 중이면 그 구독(첫 답, push)이 도착 전에 서버 t + du의 판을 주는지 보고, 아니면 미리 뽑은 지연으로
+    pull을 따로 보낸다(rsu._own_request). 늦음은 0에 가깝지만 구성상 0은 아니다(near-zero late reference, 4.9절)."""
     name = "Oracle"
+    oracle = True        # 경로를 보고하지 않은 차량의 도착도 안다(engine ROUTE)
 
     def on_route_known(self, veh, t, eng):
-        lead = 2.0 * eng.backhaul.delay_s + 1e-6
         out = []
         for vi in veh.visits:
             r = int(eng.vis_rsu[vi])
-            ts = max(t, float(eng.vis_t_in[vi]) - lead)
+            t_in = float(eng.vis_t_in[vi])
             key = (veh.vid, int(eng.vis_k[vi]))
-            out += [("claim", r, tid, li, key, ts, None) for _, tid in eng.vis_dem[vi] for li in range(self.nL)]
+            for _, tid in eng.vis_dem[vi]:
+                for li in range(self.nL):
+                    ts = (_oracle_start(eng, r, tid, li, t, t_in) if eng.backhaul.sto is not None
+                          else max(t, t_in - (2.0 * eng.backhaul.delay_s + 1e-6)))
+                    out.append(("claim", r, tid, li, key, ts, None))
+        return out
+
+
+class OraclePull(Policy):
+    """12-16 Round 4 기준선(Oracle-pull, paper_design/20 B-1): 실제 도착 시각을 아는, 늦음이 0에 가까운 pull 참조
+    (near-zero late reference, 12-18 명칭). 하한이 아니다: 백홀이 PullOnly보다 조금 클 수 있다(critic 중요-1).
+    구독하지 않는다. 실제 방문마다(경로 확인 때 모두 안다) 실제 도착 tau - 2 d_b(실제 백홀 지연)에 그 방문의 수요
+    토픽, 발행이 있는 계층마다 한 번 확인 pull을 예약한다. 확인 시각에 RSU 사본이 tau에 만료 문턱(A - lead)을
+    넘으면 PullReq를 보내고(진행 중 pull이 있으면 합친다), 아니면 보내지 않는다(rsu.prefetch, PullQ의 사전 pull과
+    같은 규칙). 시작 시각은 실제 지연을, 문턱의 lead는 설정 d_b(eng.lead)를 쓴다. 늦음 판정 기준은 A라 이 차이는
+    늦음에 영향이 없다. 답은 tau 직전에 닿으므로 서버에 신선한 판이 있으면 늦지 않는다. 진입 뒤는 PullOnly와 같다
+    (fresh 모드, 만료 재요청). 경로 보고와 예측 갱신 메시지를 보내지 않는다(도착 시각을 공짜로 아는 참조).
+    확률 백홀 지연에서는 각 확인 pull의 실현된 요청, 답 지연을 미리 알고 시작 시각을 정한다(_oracle_start).
+    진행 중 pull이 있으면 합칠지 따로 보낼지 rsu._own_request가 판의 신선도로 정한다(12-18)."""
+    name = "OraclePull"
+    oracle = True
+
+    def on_route_known(self, veh, t, eng):
+        out = []
+        for vi in veh.visits:
+            r = int(eng.vis_rsu[vi])
+            t_in = float(eng.vis_t_in[vi])
+            for _, tid in eng.vis_dem[vi]:
+                for li, L in enumerate(self.layers):
+                    if L.rate > 0 and math.isfinite(L.a_max):
+                        out.append(("pull_at", r, tid, li, _oracle_start(eng, r, tid, li, t, t_in), t_in))
         return out
 
 
@@ -132,4 +178,4 @@ class StatBound(Policy):
         return "".join("1" if x else "0" for x in np.asarray(push).ravel())
 
 
-BASELINES = {c.name: c for c in (PullOnly, EarlySub, RSUC, ReA, StatBound, Oracle)}
+BASELINES = {c.name: c for c in (PullOnly, EarlySub, RSUC, ReA, StatBound, Oracle, OraclePull)}

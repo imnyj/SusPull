@@ -31,6 +31,7 @@ class LayeredProxySub(Policy):
     force = None          # 12-08 비교 방안: "push"(EarlySubQ), "pull"(PullQ)이면 모드 판정 없이 그 모드만 쓴다
     keep_pull = False     # 12-10 변형 K: 첫 수신 전용 구독(또는 PullQ의 사전 pull 1회) 자리에 유지 pull 요구(3)를 둔다
     keep_kind = 3         # 12-11: ProposedDK의 유지 pull 요구 종류. 3 = 도착까지, 4 = 이탈 감지까지(ProposedDKHold)
+    level_div = 1         # 12-16: 분위수 수준 = eps / level_div(PullKeepEHalf, PullKeepEMeanHalf는 2)
     tunable = True
     needs_prediction = True
     sends_route = True
@@ -40,7 +41,8 @@ class LayeredProxySub(Policy):
         self.nb = int(math.ceil((eng.t_end + 4 * 3600) / self.W)) + 1
         self.hist = {}                                       # (rsu, tid) -> 창별 예측 도착 수
         self.bin_of = {}                                     # (vid, rsu, tid) -> 창 번호
-        self.level = analysis.start_quantile(self.eps)
+        # level_div = 2(12-16 Round 4, ε/2 재정의): 시작, 취소 분위수 수준 = eps/2. eps는 목표 늦은 첫 수신 확률이다
+        self.level = analysis.start_quantile(self.eps) / self.level_div
         if self.force and self.knob is not None:     # 비교 방안의 조절 변수 = 시작(또는 사전 pull) 분위수 수준
             self.level = float(self.knob)
         self.db = self.cfg.db_assumed          # RSU가 가정하는 백홀 지연(기본 = 실제 값)
@@ -295,3 +297,17 @@ class PullKeepEMean(PullKeepE):
     평균 예측 - 2 d_b(start_mean). 유지의 끝(분위수 1 - eps)과 대상 토픽(발행이 있는 모든 토픽)은 같다."""
     name = "PullKeepEMean"
     start_mean = True
+
+
+class PullKeepEHalf(PullKeepE):
+    """12-16 Round 4(critic_vc_overall 3.1절 (가)): eps = 목표 늦은 첫 수신 확률. 시작 분위수 수준 eps/2, 취소 수준
+    1 - eps/2로 두어 합집합 상한 2 x (eps/2) = eps가 목표와 맞게 한다. eps 하나에서 PullKeepE(eps/2)와 같은 실행이다
+    (PullKeepE는 eps를 분위수 수준으로만 쓴다. tests/test_round4.py가 행 전체를 대조한다)."""
+    name = "PullKeepEHalf"
+    level_div = 2
+
+
+class PullKeepEMeanHalf(PullKeepEMean):
+    """12-16 Round 4: PullKeepEMean의 eps/2 판(취소 수준 1 - eps/2, 시작은 평균 예측 - 2 d_b 그대로)."""
+    name = "PullKeepEMeanHalf"
+    level_div = 2

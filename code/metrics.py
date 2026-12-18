@@ -150,6 +150,8 @@ class MetricBook:
         self.n_first[layer] += int(m.sum())
         self.first_delay[layer].extend((tf[got] - t_in[got]).tolist())
         self.n_noreceive[layer] += int((m & ~got).sum())
+        # 12-16 B-3: 창 안 진입 표시와 늦음 표시(엔진의 지연 손실 기록용, 집계 값에는 영향 없음)
+        return m, m & ~ok
 
     def summary(self):
         out = {}

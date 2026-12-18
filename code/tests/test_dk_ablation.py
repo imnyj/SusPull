@@ -18,7 +18,8 @@ def _same(a, b):
 def test_registration_appended_at_end(cfg):
     """새 이름 셋은 목록 끝에 붙고 기존 방안의 rng 첨자는 그대로다. PullKeepE는 조절 없이 eps가 붙은 단위를 만든다."""
     names = run.METHODS + run.EXTRA_METHODS
-    assert names[-4:] == ["ProposedDKMean", "ProposedDKHold", "PullKeepE", "PullKeepEMean"]
+    # 12-16 Round 4 방안(OraclePull 등)이 그 뒤에 더 붙었다(test_round4.py). 이 넷의 자리(18~21)는 그대로다
+    assert names[18:22] == ["ProposedDKMean", "ProposedDKHold", "PullKeepE", "PullKeepEMean"]
     assert [names.index(m) for m in ("Proposed", "ProposedD", "PullQ", "EarlySubQ", "ProposedDK", "PullKeepQ")] == [
         0, 12, 14, 15, 16, 17]
     assert not {"ProposedDKMean", "ProposedDKHold", "PullKeepE"} & set(run.CALIB_KNOB)

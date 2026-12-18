@@ -41,6 +41,22 @@ The aggregated CSV files use the names of the paper in the column `method`.
 
 The supplementary experiment on a real road network uses the Luxembourg SUMO Traffic (LuST) scenario (L. Codeca et al., IEEE Intell. Transp. Syst. Mag., 2017; https://github.com/lcodeca/LuSTScenario, MIT license, commit 5edb7ec), which is not included here. Set the environment variable `LUST_DIR` to its `scenario` directory. The scripts in `code/tools/real_road/` cut a 3 x 3 km window of the city center with 18 RSUs at signalized intersections, record 08:00 to 09:00 with SUMO 1.26.0 at two demand levels, and run the same schemes and tuning as on the grid (`build_lust.py`, `run_lust.py`, then `etc/scripts/summarize_lust.py`). The RSU layout is in `data/summary/lust_rsu_layout.json`, and the aggregated results are in `data/summary/lust_summary.csv`, `lust_pairs.csv`, and `lust_calib.csv`. LuST was validated with SUMO 0.26, so the mobility produced with newer versions is not validated.
 
+## Additional experiments
+
+The following runs extend the main experiments, and their aggregates are the files `data/summary/r4_*.csv`, `lust_summary_r4.csv`, and `lust_pairs_r4.csv`.
+
+| Method key | Name in the paper | Role |
+|---|---|---|
+| `OraclePull` | Oracle-pull | Near-zero late pull reference that knows the actual arrival times and the realized backhaul delays |
+| `PullKeepEHalf`, `PullKeepEMeanHalf` | SusPull and SusPull-mean at the level epsilon/2 | Guaranteed-target variants |
+
+- Quantile levels epsilon/2: `run.py --methods PullKeepEHalf,OraclePull` with the usual epsilon list. `r4_grid_axis.csv` maps each target epsilon to the level used.
+- Stochastic backhaul delay: `run.py --bh-dist exp` or `--bh-dist sgamma` with `--bh-base` and `--bh-shape` (a fixed base plus an exponential or gamma tail with the configured mean). Summaries are `r4_bh_*.csv` and, after the oracle request rule was finalized, `r4_bh2_*.csv`.
+- LuST with evaluation seeds 11 to 20: `etc/scripts/summarize_lust.py --r4` writes `lust_summary_r4.csv` and `lust_pairs_r4.csv` with per-seed 95% intervals.
+- Assumption and cause checks: `etc/scripts/r4_a2_gap.py`, `r4_oracle_late_vehicles.py`, `r4_exempt_check.py`, and `r4_rsuc_check.py`. The bootstrap interval against Oracle-pull is from `r4_boot_oraclepull.py`.
+
+Set `LAYEREDAOI_FIRST_DUMP=1` to also store every late first receipt of a run (`first_late.npz`). Existing result columns do not change.
+
 ## Requirements
 
 Python 3.11 or later and [uv](https://docs.astral.sh/uv/). Install the dependencies with

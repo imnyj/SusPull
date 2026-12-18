@@ -55,7 +55,7 @@ class Engine:
         self.n_rsu = len(ze["rsu_xy"])
         self.t_end = float(min(cfg.sim_s, ze["info"]["n_steps"]))
         self.book = MetricBook(layers, cfg.warmup_s, self.t_end, cfg.ctrl_B)
-        self.backhaul = Backhaul(cfg.backhaul["delay_s"], cfg, self.book)
+        self.backhaul = Backhaul(cfg.backhaul["delay_s"], cfg, self.book, seed=self.seed)
         self.radio = [cfg.radio_delay(li) for li in range(len(layers))]
         toff0, tedge0 = ze["topic_off"], ze["topic_edge"]
         self.publisher = Publisher(layers, seed, self.t_end, cfg.jitter_frac, cam=cam,
@@ -112,6 +112,8 @@ class Engine:
         self.dem_plan = self.vis_k[self.dem_vis] if len(dv) else np.zeros(0, np.int64)   # 요구 키 (vid, j)
         self.dem_vid = self.vis_vid[self.dem_vis] if len(dv) else np.zeros(0, np.int64)
         self.tf = np.full((len(dv), len(layers)), INF)
+        self.record_first = False    # 12-16 B-3: True면 finalize가 늦은 첫 수신 기록(_first_late)을 결과에 넣는다
+        self.extra_pct = False       # 12-16 B-3: True면 첫 수신 지연 p50, p99, p99.9, 최댓값 열을 더한다
         self._q = []
         self._seq = 0
         self.n_events = 0
@@ -236,7 +238,7 @@ class Engine:
             self.rsus[r].on_expire(tid, li, token, t)
         elif kind == self.ROUTE:
             veh = self.vehicles[data[0]]
-            if not self.reports[veh.g] and pol.name != "Oracle":
+            if not self.reports[veh.g] and not getattr(pol, "oracle", False):   # 오라클(Oracle, OraclePull)은 안다
                 return
             if pol.sends_route:
                 n = veh.j1 - veh.j0
@@ -303,6 +305,90 @@ class Engine:
             else:
                 raise ValueError(f"unknown decision {kind}")
 
+    # ---------- 12-16 B-3: 늦은 진입의 실제 대기(지연 손실) ----------
+    @staticmethod
+    def p_star(rsu, tid, li, pubs, t_in):
+        """제외 판정의 기준 판 p*: 진입 시각 t_in까지 RSU에 닿을 수 있었던 최신 판(paper_design/20 4.9 정의).
+        고정 지연은 생성 <= t_in - d_b인 마지막 판. 확률 지연(12-16 결정)은 실현 push 도착(rsu.parr, 발행마다 뽑은
+        지연의 FIFO 누적 최댓값, 토픽별 난수열이라 모든 방안에 같다)이 t_in 이하인 마지막 판."""
+        if rsu.sto is None:
+            j = np.searchsorted(pubs, t_in - rsu.db, side="right") - 1
+        else:
+            j = np.searchsorted(rsu.parr(tid, li)[0], t_in, side="right") - 1
+        return np.where(j >= 0, pubs[np.maximum(j, 0)], -INF)
+
+    def _record_late(self, rec, li, r, tid, g2, m_win, late_m, exempt, tl_t, tl_g):
+        """창 안 실제 진입 중 늦은 진입의 (지연, 유효 판까지 대기, 진입 속도)를 모은다.
+        지연 = 첫 수신 - 진입(받지 못하면 inf). 유효 대기 = 진입부터 차량이 처음으로 나이 <= A인 판을 가진 시각까지
+        (첫 수신 판이 이미 한도를 넘었으면 그 뒤 첫 신선한 판까지, 수요 끝까지 없으면 inf). ReA처럼 낡은 사본을
+        바로 주는 방안에서 두 값이 다르다. 늦지 않은 진입은 수와 지연의 최솟값, 최댓값만 센다."""
+        A = self.layers[li].a_max
+        t_in = self.vis_t_in[self.dem_vis[g2]]
+        t_out = self.dem_t_out[g2]
+        tf = self.tf[g2, li]
+        ex = np.zeros(len(g2), bool) if exempt is None else np.asarray(exempt, bool)
+        c = rec["cnt"].setdefault(li, {"n": 0, "n_late": 0, "n_exempt": 0, "nl_min": INF, "nl_max": -INF})
+        c["n"] += int(m_win.sum())
+        c["n_late"] += int(late_m.sum())
+        c["n_exempt"] += int((m_win & ex).sum())
+        nl = m_win & ~late_m & ~ex & (tf < t_out)
+        if nl.any():
+            d = tf[nl] - t_in[nl]
+            c["nl_min"], c["nl_max"] = min(c["nl_min"], float(d.min())), max(c["nl_max"], float(d.max()))
+        if not late_m.any():
+            return
+        idx = np.flatnonzero(late_m)
+        got = tf[idx] < t_out[idx]
+        delay = np.where(got, tf[idx] - t_in[idx], INF)
+        vwait = np.full(len(idx), INF)
+        if len(tl_t):
+            ok_seg = (tl_t - tl_g) <= A
+            # nxt[k] = k 이상에서 첫 신선 구간 첨자(없으면 len)
+            cand = np.where(ok_seg, np.arange(len(tl_t)), len(tl_t))
+            nxt = np.append(np.minimum.accumulate(cand[::-1])[::-1], len(tl_t))
+            for n, d in enumerate(idx):
+                if not got[n]:
+                    continue
+                k0 = int(np.searchsorted(tl_t, tf[d], side="right")) - 1
+                if k0 >= 0 and tf[d] - tl_g[k0] <= A:
+                    x = tf[d]
+                else:
+                    k = nxt[k0 + 1]
+                    x = tl_t[k] if k < len(tl_t) else INF
+                if x < t_out[d]:
+                    vwait[n] = x - t_in[d]
+        rec["rows"].append(np.stack([np.full(len(idx), li, float), np.full(len(idx), r, float),
+                                     np.full(len(idx), tid, float), g2[idx].astype(float), t_in[idx], delay, vwait,
+                                     self.vis_v_in[self.dem_vis[g2[idx]]].astype(float)], axis=1))
+
+    def _late_summary(self, rec):
+        """행에 더할 지연 손실 열(늦은 진입만, ms와 m)과 단위 폴더에 쓸 원 기록(_first_late)."""
+        rows = np.concatenate(rec["rows"]) if rec["rows"] else np.zeros((0, 8))
+        out = {}
+        for li, c in rec["cnt"].items():
+            n = self.layers[li].name
+            x = rows[rows[:, 0] == li]
+            d, w, v = x[:, 5], x[:, 6], x[:, 7]
+            fin = np.isfinite(d)
+            out[f"lw_n_{n}"] = int(len(x))
+            out[f"lw_norecv_{n}"] = int((~fin).sum())
+            for tag, arr in (("lw", d[fin]), ("lv", w[np.isfinite(w)])):
+                for k, f in (("mean", np.mean), ("p95", lambda a: np.percentile(a, 95)),
+                             ("p99", lambda a: np.percentile(a, 99)), ("max", np.max)):
+                    out[f"{tag}_{k}_ms_{n}"] = 1000.0 * float(f(arr)) if len(arr) else math.nan
+            dist = d[fin] * v[fin]
+            dist = dist[np.isfinite(dist)]
+            out[f"lw_dist_mean_m_{n}"] = float(dist.mean()) if len(dist) else math.nan
+            out[f"lw_dist_max_m_{n}"] = float(dist.max()) if len(dist) else math.nan
+            out[f"nl_delay_max_ms_{n}"] = 1000.0 * c["nl_max"] if math.isfinite(c["nl_max"]) else math.nan
+        cnt = np.array([[li, c["n"], c["n_late"], c["n_exempt"], c["nl_min"], c["nl_max"]]
+                        for li, c in sorted(rec["cnt"].items())], float).reshape(-1, 6)
+        out["_first_late"] = {"rows": rows, "cols": np.array(["layer", "rsu", "tid", "dem", "t_in", "delay_s",
+                                                                "valid_wait_s", "v_in_mps"]),
+                              "cnt": cnt, "cnt_cols": np.array(["layer", "n_first", "n_late", "n_exempt",
+                                                                 "nonlate_delay_min_s", "nonlate_delay_max_s"])}
+        return out
+
     def finalize(self):
         book = self.book
         aos = self.cfg.viol_def == "aos"
@@ -312,6 +398,7 @@ class Engine:
         order = np.lexsort((self.dem_tid, dem_rsu))
         keys = np.stack([dem_rsu[order], self.dem_tid[order]], axis=1) if len(order) else np.zeros((0, 2), int)
         cut = np.flatnonzero(np.any(np.diff(keys, axis=0) != 0, axis=1)) + 1 if len(order) else []
+        rec = {"cnt": {}, "rows": []}            # B-3 기록(record_first일 때만 채운다)
         for grp in np.split(order, cut):
             if len(grp) == 0:
                 continue
@@ -327,7 +414,11 @@ class Engine:
                     j = np.searchsorted(pubs, tl_g, side="right")
                     # AoS 위반 시작 = 다음 판이 구독으로 차량에 닿을 수 있는 시각(생성 + d_b + 무선 지연, LP1-07).
                     # CAM 발행처럼 판 간격이 A보다 길면, 전달 지연만큼의 피할 수 없는 구간을 위반으로 세지 않는다
-                    nxt = np.where(j < len(pubs), pubs[np.minimum(j, len(pubs) - 1)] + rsu.db + self.radio[li], INF)
+                    if rsu.sto is None:
+                        nxt = np.where(j < len(pubs), pubs[np.minimum(j, len(pubs) - 1)] + rsu.db + self.radio[li], INF)
+                    else:       # 확률 지연: 그 판의 실현 push 도착(rsu.parr) + 무선 지연
+                        pa = rsu.parr(tid, li)[0]
+                        nxt = np.where(j < len(pubs), pa[np.minimum(j, len(pubs) - 1)] + self.radio[li], INF)
                 book.on_age_segment(li, tl_t, tl_g, t_in[grp], t_out[grp], self.tf[grp, li],
                                     floor_tl=(pubs, pubs), tl_next=nxt)
                 g2 = grp[real[grp]]
@@ -345,12 +436,23 @@ class Engine:
                 # 수신 시각이 늦은 경우를 빼지 못해 Oracle의 late_T4가 9.5%였다(runs_v2).
                 exempt = None
                 if len(pubs):
-                    j = np.searchsorted(pubs, t_in[g2] - rsu.db, side="right") - 1
-                    p_star = np.where(j >= 0, pubs[np.maximum(j, 0)], -INF)
+                    p_star = self.p_star(rsu, tid, li, pubs, t_in[g2])
                     with np.errstate(invalid="ignore"):
                         exempt = (t_in[g2] - p_star) > self.layers[li].a_max
-                book.on_first_receive(li, t_in[g2], t_out[g2], self.tf[g2, li], self.radio[li], fresh, exempt)
+                m_win, late_m = book.on_first_receive(li, t_in[g2], t_out[g2], self.tf[g2, li], self.radio[li],
+                                                      fresh, exempt)
+                if self.record_first and math.isfinite(self.layers[li].a_max):
+                    self._record_late(rec, li, r, tid, g2, m_win, late_m, exempt, tl_t, tl_g)
         out = book.summary()
+        if self.extra_pct:      # 12-16 확률 백홀 지연 실험: 첫 수신 지연의 분위수 열을 더한다(기본 실행에는 없다)
+            for li, L in enumerate(self.layers):
+                fd = book.first_delay[li]
+                for q in (50, 99, 99.9):
+                    out[f"first_p{q:g}_ms_{L.name}"] = 1000.0 * float(np.percentile(fd, q)) if fd else math.nan
+                out[f"first_max_ms_{L.name}"] = 1000.0 * float(np.max(fd)) if fd else math.nan
+            out["bh_dist"] = self.backhaul.dist
+        if self.record_first:
+            out.update(self._late_summary(rec))
         out["n_events"] = self.n_events
         out["n_demands"] = int(len(self.dem_vis))
         out.update(self.policy.report())

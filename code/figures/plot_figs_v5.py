@@ -1,6 +1,7 @@
 """v5 결과의 논문 그림을 그린다(Elsevier Vehicular Communications 원고용).
 실행: .venv/Scripts/python.exe code/figures/plot_figs_v5.py [그림 이름 ...]
-입력(읽기 전용): data/summary/v5_summary.csv, v5_by_env.csv, v5_pairs_vs_laps.csv
+입력(읽기 전용): data/summary/v5_summary.csv, v5_by_env.csv, v5_pairs_vs_laps.csv,
+  data/summary/r4_v5fmt/v5_summary.csv(12-18: Round 4 runs_r4를 같은 스크립트로 요약한 표. Oracle-pull 행만 더한다)
 출력: visualizer/<이름>.pdf, visualizer/<이름>.png(300 dpi), 덮어쓰기.
 
 방안의 표시 이름, 데이터 키, 색, 표지, 순서는 visualizer/config.md의 '모델 배정' 표를 실행할 때 읽어서 쓴다
@@ -52,7 +53,7 @@ def load_config():
         if m:
             order.append(m.group(2))
             spec[m.group(2)] = (m.group(3), m.group(4), m.group(5))
-    if len(order) < 13 or "SusPull" not in spec:
+    if len(order) < 14 or "SusPull" not in spec or "Oracle-pull" not in spec:
         raise RuntimeError(f"config.md의 모델 배정 표를 읽지 못했다: {order}")
     return order, spec
 
@@ -65,6 +66,12 @@ MARK = {m: SPEC[m][2] for m in ORDER}
 _need = ["variant", "method", "code_name", "eps", "bh32_GB", "bh32_data_GB", "bh32_ctrl_GB", "bh32_route_GB",
          "latec_T3", "latec_lo_T3", "latec_hi_T3", "latec_T2", "latec_lo_T2", "latec_hi_T2", "n_env_over_eps"]
 S = pd.read_csv(SUM / "v5_summary.csv")
+# 12-18 R6: Oracle-pull(data/runs_r4)의 기본 변형 행을 더한다. runs_v5에는 이 방안이 없다
+_R4 = pd.read_csv(SUM / "r4_v5fmt" / "v5_summary.csv")
+_R4 = _R4[(_R4.variant == "base") & (_R4.code_name == "OraclePull")]
+if len(_R4) != 1 or (S.code_name == "OraclePull").any():
+    raise RuntimeError(f"Oracle-pull 행이 하나가 아니거나 v5_summary.csv와 겹친다: {len(_R4)}")
+S = pd.concat([S, _R4], ignore_index=True)
 _miss = [c for c in _need if c not in S.columns]
 if _miss:
     raise RuntimeError(f"v5_summary.csv에 열이 없다: {_miss}")
@@ -137,9 +144,9 @@ def fig_late():
     PullOnly와 EarlySub는 ε로 조절하지 않으므로(eps NaN) 같은 값을 여섯 ε에 되풀이해 수평선으로 그린다.
     RSUC와 ReA는 뺀다: ReA는 계층 3이 0.711, 계층 2가 0.099로 다른 방안보다 두 자리 이상 크고 ε에 반응하지 않으며,
     RSUC는 계층 3이 0이라 EarlySub와 겹치고 계층 2가 0.024로 축 위쪽을 벗어난다. 둘 다 본문 문장으로 쓴다."""
-    ms = ["SusPull", "PullOnly", "EarlySub", "StatBound", "PullQ", "PullKeepQ", "EarlySubQ"]
+    ms = ["SusPull", "PullOnly", "EarlySub", "StatBound", "PullQ", "PullKeepQ", "EarlySubQ", "Oracle-pull"]
     ms = [m for m in ORDER if m in ms]
-    fig, axs = plt.subplots(1, 2, figsize=(W2, 2.55), sharey=True)
+    fig, axs = plt.subplots(1, 2, figsize=(W2, 2.7), sharey=True)
     # 겹치는 방안은 아래 것을 크게, 위 것을 작게 그린다(계층 3: PullOnly = StatBound, 0: EarlySub 등)
     size = {"PullOnly": 6.5, "EarlySub": 6.5, "StatBound": 3.2, "SusPull": 4.5}
     zo = {"PullOnly": 2, "EarlySub": 2, "StatBound": 6, "SusPull": 5}
@@ -165,12 +172,14 @@ def fig_late():
     axs[0].set_ylabel("Late first receipt ratio")
     h, l = axs[0].get_legend_handles_labels()
     h, l = h[1:] + h[:1], l[1:] + l[:1]
-    fig.subplots_adjust(top=0.88, wspace=0.06)
-    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 0.885), ncol=8, frameon=False, handletextpad=0.3,
+    fig.subplots_adjust(top=0.83, wspace=0.06)
+    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 0.835), ncol=5, frameon=False, handletextpad=0.3,
                columnspacing=0.9)
     save(fig, "fig_late")
-    print("CHECK fig_late: PullOnly T3 = %.3f%%, SusPull T3(eps 0.01) = %.5f%%, PullQ T3(eps 0.01) = %.3f%%" % (
-        100 * row("PullOnly").latec_T3, 100 * row("SusPull").latec_T3, 100 * row("PullQ").latec_T3))
+    print("CHECK fig_late: PullOnly T3 = %.3f%%, SusPull T3(eps 0.01) = %.5f%%, PullQ T3(eps 0.01) = %.3f%%, "
+          "Oracle-pull T3/T2 = %.3g/%.3g" % (
+              100 * row("PullOnly").latec_T3, 100 * row("SusPull").latec_T3, 100 * row("PullQ").latec_T3,
+              row("Oracle-pull").latec_T3, row("Oracle-pull").latec_T2))
 
 
 def fig_tradeoff():
@@ -179,7 +188,7 @@ def fig_tradeoff():
     (EarlySub, EarlySubQ, Oracle). 0은 FLOOR에 그린다(EarlySub). ReA(83.6 GB, 0.71)와 RSUC(722 GB)는 축 범위
     밖이라 그리지 않고 값을 그림 안의 주석으로 적는다. SusPull-mean은 표 III의 대상이라 넣지 않는다."""
     ms = ["SusPull", "PullOnly", "EarlySub", "StatBound", "Oracle", "PullQ", "PullKeepQ", "EarlySubQ",
-          "SusPull-sel", "SusPull-sel-sub"]
+          "SusPull-sel", "SusPull-sel-sub", "Oracle-pull"]
     ms = [m for m in ORDER if m in ms]
     xl, xr = (125.0, 151.0), (287.5, 301.0)
     fig, (a, b) = plt.subplots(1, 2, figsize=(W2, 2.7), sharey=True,
@@ -194,7 +203,7 @@ def fig_tradeoff():
         x, y = g.bh32_GB.to_numpy(), clip0(g.latec_T3)
         if not all(xl[0] <= v <= xl[1] or xr[0] <= v <= xr[1] for v in x):
             raise RuntimeError(f"{m}: 백홀 {x}가 두 축 범위 밖에 있다")
-        big = 6.5 if m in ("PullOnly", "EarlySub") else 5.5
+        big = 6.5 if m in ("PullOnly", "EarlySub") else 5.5    # Oracle-pull은 PullOnly와 x가 같아(0.005 GB 차) y로만 갈린다
         for ax in (a, b):
             ax.plot(x, y, marker=MARK[m], color=COLOR[m], ms=2.8, lw=0.9, zorder=3)
             r0 = g if g.eps.isna().all() else g[np.isclose(g.eps, EPS0)]
@@ -224,12 +233,14 @@ def fig_tradeoff():
     a.text(0.985, 0.17, note, transform=a.transAxes, ha="right", va="bottom", fontsize=FS - 2, color="0.25",
            linespacing=1.35)
     fig.subplots_adjust(top=0.83)
-    fig.legend(handles=hs, loc="lower center", bbox_to_anchor=(0.5, 0.835), ncol=5, frameon=False,
+    fig.legend(handles=hs, loc="lower center", bbox_to_anchor=(0.5, 0.835), ncol=6, frameon=False,
                handletextpad=0.3, columnspacing=1.0)
     save(fig, "fig_tradeoff")
-    print("CHECK fig_tradeoff: SusPull(eps 0.01) = %.2f GB, %.5f%%; PullOnly = %.2f GB, %.3f%%; EarlySub = %.2f GB" % (
-        row("SusPull").bh32_GB, 100 * row("SusPull").latec_T3, row("PullOnly").bh32_GB,
-        100 * row("PullOnly").latec_T3, row("EarlySub").bh32_GB))
+    print("CHECK fig_tradeoff: SusPull(eps 0.01) = %.2f GB, %.5f%%; PullOnly = %.2f GB, %.3f%%; EarlySub = %.2f GB; "
+          "Oracle-pull = %.3f GB, %.3g" % (
+              row("SusPull").bh32_GB, 100 * row("SusPull").latec_T3, row("PullOnly").bh32_GB,
+              100 * row("PullOnly").latec_T3, row("EarlySub").bh32_GB, row("Oracle-pull").bh32_GB,
+              row("Oracle-pull").latec_T3))
 
 
 def fig_breakdown():
@@ -237,7 +248,7 @@ def fig_breakdown():
     (b) Data를 뺀 제어와 RouteReport·PredUpdate만(전체 눈금에서는 2~8 GB가 읽히지 않아 따로 그린다).
     RSUC는 722 GB로 다른 방안(84~299 GB)의 두 배를 넘어 뺀다. ablation 변형(11~13번)은 표 III의 대상이라 뺀다.
     세 구성의 합이 bh32_GB와 다르면 오류를 낸다."""
-    cand = [m for m in ORDER[:10] if m != "RSUC"]
+    cand = [m for m in ORDER[:10] if m != "RSUC"] + ["Oracle-pull"]     # 12-18 R6: Oracle-pull을 끝에 더한다
     ms, rs = [], []
     for m in cand:
         r = row(m)
@@ -270,8 +281,11 @@ def fig_breakdown():
                handletextpad=0.4, columnspacing=1.4)
     save(fig, "fig_breakdown")
     s, e, p = row("SusPull"), row("EarlySub"), row("PullOnly")
-    print("CHECK fig_breakdown: SusPull Data/ctrl/route = %.2f/%.2f/%.2f GB, EarlySub Data = %.2f GB, PullOnly ctrl = %.2f GB"
-          % (s.bh32_data_GB, s.bh32_ctrl_GB, s.bh32_route_GB, e.bh32_data_GB, p.bh32_ctrl_GB))
+    o = row("Oracle-pull")
+    print("CHECK fig_breakdown: SusPull Data/ctrl/route = %.2f/%.2f/%.2f GB, EarlySub Data = %.2f GB, PullOnly ctrl = %.2f GB, "
+          "Oracle-pull Data/ctrl/route = %.2f/%.2f/%.2f GB"
+          % (s.bh32_data_GB, s.bh32_ctrl_GB, s.bh32_route_GB, e.bh32_data_GB, p.bh32_ctrl_GB,
+             o.bh32_data_GB, o.bh32_ctrl_GB, o.bh32_route_GB))
 
 
 def fig_heatmap():
